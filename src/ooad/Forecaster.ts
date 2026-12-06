@@ -99,11 +99,12 @@ export class LinearRegressionForecaster implements Forecaster {
 
     if (sorted.length === 1) {
       const only = sorted[0];
+      const onlyDaily = only.getDailyVolumeLiters();
       const historical: HistoricalComparisonPoint[] = [
         {
           date: only.date,
-          actualLiters: only.volumeLiters,
-          predictedLiters: only.volumeLiters,
+          actualLiters: onlyDaily,
+          predictedLiters: onlyDaily,
           deviationLiters: 0,
           deviationPercent: 0,
           source: only.source,
@@ -111,19 +112,19 @@ export class LinearRegressionForecaster implements Forecaster {
       ];
       const future: FutureForecastPoint[] = Array.from({ length: horizonDays }, (_, i) => ({
         date: addDays(only.date, i + 1),
-        predictedLiters: only.volumeLiters,
-        lowerBoundLiters: Number((only.volumeLiters * 0.9).toFixed(1)),
-        upperBoundLiters: Number((only.volumeLiters * 1.1).toFixed(1)),
+        predictedLiters: onlyDaily,
+        lowerBoundLiters: Number((onlyDaily * 0.9).toFixed(1)),
+        upperBoundLiters: Number((onlyDaily * 1.1).toFixed(1)),
       }));
       return {
         methodKey: this.methodKey,
         methodName: this.name,
         explanation: this.explain(),
-        formulaSummary: `y = ${only.volumeLiters.toFixed(1)} L (single baseline reading)`,
+        formulaSummary: `y = ${onlyDaily.toFixed(1)} L (single baseline reading)`,
         historical,
         future,
-        nextDayPredictedLiters: only.volumeLiters,
-        horizonTotalPredictedLiters: Number((only.volumeLiters * horizonDays).toFixed(1)),
+        nextDayPredictedLiters: onlyDaily,
+        horizonTotalPredictedLiters: Number((onlyDaily * horizonDays).toFixed(1)),
         maeLiters: 0,
         rmseLiters: 0,
         slopeLitersPerDay: 0,
@@ -133,7 +134,7 @@ export class LinearRegressionForecaster implements Forecaster {
 
     // Use robust trimmed/winsorized values when fitting the baseline line so extreme leak spikes
     // do not artificially pull the expected baseline upward and mask future leaks.
-    const vols = sorted.map((r) => r.volumeLiters);
+    const vols = sorted.map((r) => r.getDailyVolumeLiters());
     const sortedVols = [...vols].sort((a, b) => a - b);
     const q1 = sortedVols[Math.floor(sortedVols.length * 0.25)];
     const q3 = sortedVols[Math.floor(sortedVols.length * 0.75)];
@@ -142,7 +143,7 @@ export class LinearRegressionForecaster implements Forecaster {
 
     const n = sorted.length;
     const xValues = sorted.map((_, idx) => idx);
-    const yFit = sorted.map((r) => Math.min(r.volumeLiters, upperFence));
+    const yFit = sorted.map((r) => Math.min(r.getDailyVolumeLiters(), upperFence));
 
     const meanX = xValues.reduce((s, x) => s + x, 0) / n;
     const meanY = yFit.reduce((s, y) => s + y, 0) / n;
@@ -172,13 +173,14 @@ export class LinearRegressionForecaster implements Forecaster {
     });
 
     const historical: HistoricalComparisonPoint[] = sorted.map((r, idx) => {
+      const dailyActual = r.getDailyVolumeLiters();
       const trendVal = Math.max(intercept + slope * idx, 10);
       const predicted = Number((trendVal * dowFactor[r.getDayOfWeek()]).toFixed(1));
-      const deviationLiters = Number((r.volumeLiters - predicted).toFixed(1));
+      const deviationLiters = Number((dailyActual - predicted).toFixed(1));
       const deviationPercent = predicted > 0 ? Number(((deviationLiters / predicted) * 100).toFixed(1)) : 0;
       return {
         date: r.date,
-        actualLiters: r.volumeLiters,
+        actualLiters: dailyActual,
         predictedLiters: predicted,
         deviationLiters,
         deviationPercent,
@@ -275,14 +277,15 @@ export class MovingAverageForecaster implements Forecaster {
       };
     }
 
-    const vols = sorted.map((r) => r.volumeLiters);
+    const vols = sorted.map((r) => r.getDailyVolumeLiters());
     const median = [...vols].sort((a, b) => a - b)[Math.floor(vols.length / 2)];
     const dampened = vols.map((v) => (v > median * 1.45 ? median * 1.25 : v));
 
     const historical: HistoricalComparisonPoint[] = sorted.map((r, idx) => {
+      const dailyActual = r.getDailyVolumeLiters();
       let predicted: number;
       if (idx === 0) {
-        predicted = r.volumeLiters;
+        predicted = dailyActual;
       } else {
         const start = Math.max(0, idx - this.windowSize);
         const window = dampened.slice(start, idx);
@@ -295,11 +298,11 @@ export class MovingAverageForecaster implements Forecaster {
         }
         predicted = Number((weightedSum / weightTotal).toFixed(1));
       }
-      const deviationLiters = Number((r.volumeLiters - predicted).toFixed(1));
+      const deviationLiters = Number((dailyActual - predicted).toFixed(1));
       const deviationPercent = predicted > 0 ? Number(((deviationLiters / predicted) * 100).toFixed(1)) : 0;
       return {
         date: r.date,
-        actualLiters: r.volumeLiters,
+        actualLiters: dailyActual,
         predictedLiters: predicted,
         deviationLiters,
         deviationPercent,
@@ -316,7 +319,7 @@ export class MovingAverageForecaster implements Forecaster {
       tailWeighted += tailWindow[j] * w;
       tailW += w;
     }
-    const baseNext = tailW > 0 ? tailWeighted / tailW : sorted[sorted.length - 1].volumeLiters;
+    const baseNext = tailW > 0 ? tailWeighted / tailW : sorted[sorted.length - 1].getDailyVolumeLiters();
 
     // Small drift estimate between prior window and current window
     const prevWindow = dampened.slice(-this.windowSize * 2, -this.windowSize);

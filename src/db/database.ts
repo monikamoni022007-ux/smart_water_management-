@@ -22,8 +22,16 @@ import {
   LeakAnalysisResult,
   LeakDetector,
   LeakThresholds,
+  PendingContextReading,
 } from '../ooad/LeakDetector';
-import { DataSource, Reading, ReadingInput } from '../ooad/Reading';
+import {
+  ActivityContext,
+  ALLOWED_ACTIVITY_CONTEXTS,
+  DataSource,
+  Reading,
+  ReadingInput,
+  ReadingMode,
+} from '../ooad/Reading';
 import { FlowSensor } from '../ooad/Sensor';
 import { UsagePredictor } from '../ooad/UsagePredictor';
 import { User, UserProps } from '../ooad/User';
@@ -54,6 +62,7 @@ export interface WorkspacePayload {
     overallRiskLevel: LeakAnalysisResult['overallRiskLevel'];
     activeAlertsCount: number;
     lastAnalyzedDate: string | null;
+    pendingContextReadings: PendingContextReading[];
   };
   alerts: AlertProps[];
   conservation: ConservationProgress;
@@ -81,6 +90,44 @@ class SqliteAlertObserver implements AlertObserver {
   }
 }
 
+interface ReadingRow {
+  id: number;
+  user_id: number;
+  meter_id: string;
+  date: string;
+  volume_liters: number;
+  night_flow_lph: number;
+  source: DataSource;
+  notes: string;
+  reading_mode: ReadingMode;
+  meter_reading_liters: number | null;
+  previous_meter_reading_liters: number | null;
+  interval_days: number;
+  activity_context: ActivityContext;
+  people_at_home: number | null;
+  created_at: string;
+}
+
+interface AlertRow {
+  id: number;
+  user_id: number;
+  date: string;
+  risk_level: Alert['riskLevel'];
+  rule_triggered: string;
+  reason: string;
+  expected_liters: number;
+  expected_min_liters: number;
+  expected_max_liters: number;
+  difference_liters: number;
+  actual_liters: number;
+  night_flow_lph: number;
+  abnormal_pattern: string;
+  activity_context: ActivityContext;
+  recommended_action: string;
+  status: AlertStatus;
+  created_at: string;
+}
+
 export class WaterDatabase {
   private readonly db: DatabaseSync;
 
@@ -89,6 +136,13 @@ export class WaterDatabase {
     this.db.exec('PRAGMA foreign_keys = ON;');
     this.initSchema();
     this.seedInitialUsers();
+  }
+
+  private ensureColumn(tableName: string, columnName: string, alterSql: string): void {
+    const cols = this.db.prepare(`PRAGMA table_info(${tableName})`).all() as Array<{ name: string }>;
+    if (!cols.some((c) => c.name === columnName)) {
+      this.db.exec(alterSql);
+    }
   }
 
   private initSchema(): void {
@@ -112,6 +166,12 @@ export class WaterDatabase {
         night_flow_lph REAL NOT NULL DEFAULT 2.0,
         source TEXT NOT NULL DEFAULT 'manual',
         notes TEXT NOT NULL DEFAULT '',
+        reading_mode TEXT NOT NULL DEFAULT 'daily',
+        meter_reading_liters REAL,
+        previous_meter_reading_liters REAL,
+        interval_days INTEGER NOT NULL DEFAULT 1,
+        activity_context TEXT NOT NULL DEFAULT '',
+        people_at_home INTEGER,
         created_at TEXT NOT NULL DEFAULT (datetime('now')),
         FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
       );
@@ -127,8 +187,13 @@ export class WaterDatabase {
         rule_triggered TEXT NOT NULL,
         reason TEXT NOT NULL,
         expected_liters REAL NOT NULL,
+        expected_min_liters REAL NOT NULL DEFAULT 0,
+        expected_max_liters REAL NOT NULL DEFAULT 0,
+        difference_liters REAL NOT NULL DEFAULT 0,
         actual_liters REAL NOT NULL,
         night_flow_lph REAL NOT NULL DEFAULT 0,
+        abnormal_pattern TEXT NOT NULL DEFAULT '',
+        activity_context TEXT NOT NULL DEFAULT '',
         recommended_action TEXT NOT NULL,
         status TEXT NOT NULL DEFAULT 'Active',
         created_at TEXT NOT NULL DEFAULT (datetime('now')),
@@ -162,6 +227,71 @@ export class WaterDatabase {
         FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
       );
     `);
+
+    // Safe additive migrations for pre-existing water_management.db files
+    this.ensureColumn(
+      'water_readings',
+      'reading_mode',
+      "ALTER TABLE water_readings ADD COLUMN reading_mode TEXT NOT NULL DEFAULT 'daily'"
+    );
+    this.ensureColumn(
+      'water_readings',
+      'meter_reading_liters',
+      'ALTER TABLE water_readings ADD COLUMN meter_reading_liters REAL'
+    );
+    this.ensureColumn(
+      'water_readings',
+      'previous_meter_reading_liters',
+      'ALTER TABLE water_readings ADD COLUMN previous_meter_reading_liters REAL'
+    );
+    this.ensureColumn(
+      'water_readings',
+      'interval_days',
+      'ALTER TABLE water_readings ADD COLUMN interval_days INTEGER NOT NULL DEFAULT 1'
+    );
+    this.ensureColumn(
+      'water_readings',
+      'activity_context',
+      "ALTER TABLE water_readings ADD COLUMN activity_context TEXT NOT NULL DEFAULT ''"
+    );
+    this.ensureColumn(
+      'water_readings',
+      'people_at_home',
+      'ALTER TABLE water_readings ADD COLUMN people_at_home INTEGER'
+    );
+
+    this.ensureColumn(
+      'alerts',
+      'expected_min_liters',
+      'ALTER TABLE alerts ADD COLUMN expected_min_liters REAL NOT NULL DEFAULT 0'
+    );
+    this.ensureColumn(
+      'alerts',
+      'expected_max_liters',
+      'ALTER TABLE alerts ADD COLUMN expected_max_liters REAL NOT NULL DEFAULT 0'
+    );
+    this.ensureColumn(
+      'alerts',
+      'difference_liters',
+      'ALTER TABLE alerts ADD COLUMN difference_liters REAL NOT NULL DEFAULT 0'
+    );
+    this.ensureColumn(
+      'alerts',
+      'abnormal_pattern',
+      "ALTER TABLE alerts ADD COLUMN abnormal_pattern TEXT NOT NULL DEFAULT ''"
+    );
+    this.ensureColumn(
+      'alerts',
+      'activity_context',
+      "ALTER TABLE alerts ADD COLUMN activity_context TEXT NOT NULL DEFAULT ''"
+    );
+
+    const legacyAlertUsers = this.db
+      .prepare('SELECT DISTINCT user_id FROM alerts WHERE expected_max_liters = 0')
+      .all() as unknown as Array<{ user_id: number }>;
+    for (const row of legacyAlertUsers) {
+      this.recomputeAlertsForUser(row.user_id);
+    }
   }
 
   private seedInitialUsers(): void {
@@ -206,6 +336,26 @@ export class WaterDatabase {
       actionLabel: 'Switched to eco-cycle washing program',
     });
     this.loadSampleDataset(u2.id, 'apartment14', today);
+  }
+
+  private mapReadingRow(r: ReadingRow): Reading {
+    return new Reading({
+      id: r.id,
+      userId: r.user_id,
+      meterId: r.meter_id,
+      date: r.date,
+      volumeLiters: r.volume_liters,
+      nightFlowLph: r.night_flow_lph,
+      source: r.source,
+      notes: r.notes,
+      readingMode: r.reading_mode,
+      meterReadingLiters: r.meter_reading_liters,
+      previousMeterReadingLiters: r.previous_meter_reading_liters,
+      intervalDays: r.interval_days,
+      activityContext: r.activity_context,
+      peopleAtHome: r.people_at_home,
+      createdAt: r.created_at,
+    });
   }
 
   public listUsers(): UserProps[] {
@@ -312,7 +462,6 @@ export class WaterDatabase {
     const userId = Number(result.lastInsertRowid);
     const user = this.getUserById(userId)!;
 
-    // Default settings & conservation goal
     this.db
       .prepare(
         `INSERT INTO user_settings (
@@ -427,39 +576,97 @@ export class WaterDatabase {
   public getReadingsForUser(userId: number): Reading[] {
     const rows = this.db
       .prepare(
-        'SELECT id, user_id, meter_id, date, volume_liters, night_flow_lph, source, notes, created_at FROM water_readings WHERE user_id = ? ORDER BY date ASC, id ASC'
+        `SELECT id, user_id, meter_id, date, volume_liters, night_flow_lph, source, notes,
+                reading_mode, meter_reading_liters, previous_meter_reading_liters,
+                interval_days, activity_context, people_at_home, created_at
+         FROM water_readings
+         WHERE user_id = ?
+         ORDER BY date ASC, id ASC`
       )
-      .all(userId) as Array<{
-      id: number;
-      user_id: number;
-      meter_id: string;
-      date: string;
-      volume_liters: number;
-      night_flow_lph: number;
-      source: DataSource;
-      notes: string;
-      created_at: string;
-    }>;
+      .all(userId) as unknown as ReadingRow[];
 
-    return rows.map(
-      (r) =>
-        new Reading({
-          id: r.id,
-          userId: r.user_id,
-          meterId: r.meter_id,
-          date: r.date,
-          volumeLiters: r.volume_liters,
-          nightFlowLph: r.night_flow_lph,
-          source: r.source,
-          notes: r.notes,
-          createdAt: r.created_at,
-        })
-    );
+    return rows.map((r) => this.mapReadingRow(r));
+  }
+
+  private resolveCumulativeReading(
+    userId: number,
+    input: ReadingInput,
+    excludeReadingId?: number
+  ): {
+    volumeLiters: number;
+    meterReadingLiters: number;
+    previousMeterReadingLiters: number;
+    intervalDays: number;
+  } {
+    const currentMeter = Number(input.meterReadingLiters);
+    if (!Number.isFinite(currentMeter) || currentMeter <= 0) {
+      throw new Error('Current cumulative meter reading must be a positive number.');
+    }
+
+    let previousMeter =
+      input.previousMeterReadingLiters !== undefined && input.previousMeterReadingLiters !== null
+        ? Number(input.previousMeterReadingLiters)
+        : null;
+    let intervalDays = Math.max(1, Math.round(Number(input.intervalDays ?? 1)));
+
+    const priorRow = this.db
+      .prepare(
+        `SELECT id, date, meter_reading_liters
+         FROM water_readings
+         WHERE user_id = ? AND meter_reading_liters IS NOT NULL AND date <= ?
+           ${excludeReadingId ? 'AND id != ?' : ''}
+         ORDER BY date DESC, id DESC
+         LIMIT 1`
+      )
+      .get(...(excludeReadingId ? [userId, input.date, excludeReadingId] : [userId, input.date])) as
+      | { id: number; date: string; meter_reading_liters: number }
+      | undefined;
+
+    if (previousMeter === null) {
+      if (!priorRow) {
+        throw new Error(
+          'Please provide a starting previous meter reading for your first cumulative entry.'
+        );
+      }
+      previousMeter = Number(priorRow.meter_reading_liters);
+    }
+
+    if (priorRow && priorRow.date < input.date && input.intervalDays === undefined) {
+      const diffMs =
+        new Date(`${input.date}T12:00:00Z`).getTime() -
+        new Date(`${priorRow.date}T12:00:00Z`).getTime();
+      const diffDays = Math.round(diffMs / 86400000);
+      if (diffDays >= 1 && diffDays <= 60) {
+        intervalDays = diffDays;
+      }
+    }
+
+    const volumeLiters = Reading.computeConsumptionFromMeter(currentMeter, previousMeter);
+    return {
+      volumeLiters,
+      meterReadingLiters: Number(currentMeter.toFixed(1)),
+      previousMeterReadingLiters: Number(previousMeter.toFixed(1)),
+      intervalDays,
+    };
   }
 
   public addReading(userId: number, input: ReadingInput): Reading {
     const user = this.getUserById(userId);
     if (!user) throw new Error('User not found.');
+
+    const mode: ReadingMode = input.readingMode === 'cumulative' ? 'cumulative' : 'daily';
+    let resolvedVolume = Number(input.volumeLiters);
+    let meterReadingLiters: number | null = null;
+    let previousMeterReadingLiters: number | null = null;
+    let intervalDays = Math.max(1, Math.round(Number(input.intervalDays ?? 1)));
+
+    if (mode === 'cumulative') {
+      const resolved = this.resolveCumulativeReading(userId, input);
+      resolvedVolume = resolved.volumeLiters;
+      meterReadingLiters = resolved.meterReadingLiters;
+      previousMeterReadingLiters = resolved.previousMeterReadingLiters;
+      intervalDays = resolved.intervalDays;
+    }
 
     const sensor = new FlowSensor(`FS-${user.getMeterId()}`);
     const validated = sensor.captureReading({
@@ -467,16 +674,25 @@ export class WaterDatabase {
       userId,
       meterId: user.getMeterId(),
       date: input.date,
-      volumeLiters: Number(input.volumeLiters),
+      volumeLiters: resolvedVolume,
       nightFlowLph: Number(input.nightFlowLph),
       source: input.source ?? 'manual',
       notes: input.notes ?? '',
+      readingMode: mode,
+      meterReadingLiters,
+      previousMeterReadingLiters,
+      intervalDays,
+      activityContext: input.activityContext ?? '',
+      peopleAtHome: input.peopleAtHome ?? null,
     });
 
     const result = this.db
       .prepare(
-        `INSERT INTO water_readings (user_id, meter_id, date, volume_liters, night_flow_lph, source, notes)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO water_readings (
+          user_id, meter_id, date, volume_liters, night_flow_lph, source, notes,
+          reading_mode, meter_reading_liters, previous_meter_reading_liters,
+          interval_days, activity_context, people_at_home
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         userId,
@@ -485,28 +701,81 @@ export class WaterDatabase {
         validated.volumeLiters,
         validated.nightFlowLph,
         validated.source,
-        validated.notes
+        validated.notes,
+        validated.readingMode,
+        validated.meterReadingLiters,
+        validated.previousMeterReadingLiters,
+        validated.intervalDays,
+        validated.activityContext,
+        validated.peopleAtHome
       );
 
     const createdId = Number(result.lastInsertRowid);
     this.recomputeAlertsForUser(userId);
 
-    return new Reading({
-      ...validated.toJSON(),
-      id: createdId,
-    });
+    const row = this.db
+      .prepare('SELECT * FROM water_readings WHERE id = ? AND user_id = ?')
+      .get(createdId, userId) as unknown as ReadingRow;
+
+    return this.mapReadingRow(row);
   }
 
   public updateReading(userId: number, readingId: number, input: ReadingInput): Reading {
     const existing = this.db
-      .prepare('SELECT id, source FROM water_readings WHERE id = ? AND user_id = ?')
-      .get(readingId, userId) as { id: number; source: DataSource } | undefined;
+      .prepare('SELECT * FROM water_readings WHERE id = ? AND user_id = ?')
+      .get(readingId, userId) as unknown as ReadingRow | undefined;
 
     if (!existing) {
       throw new Error('Reading not found for current user.');
     }
 
-    const validation = Reading.validateInput(input);
+    const mode: ReadingMode = input.readingMode === 'cumulative' ? 'cumulative' : 'daily';
+    let resolvedVolume = Number(input.volumeLiters);
+    let meterReadingLiters: number | null =
+      mode === 'cumulative' && input.meterReadingLiters != null
+        ? Number(input.meterReadingLiters)
+        : null;
+    let previousMeterReadingLiters: number | null =
+      mode === 'cumulative' && input.previousMeterReadingLiters != null
+        ? Number(input.previousMeterReadingLiters)
+        : null;
+    let intervalDays = Math.max(1, Math.round(Number(input.intervalDays ?? existing.interval_days ?? 1)));
+
+    if (mode === 'cumulative') {
+      const resolved = this.resolveCumulativeReading(
+        userId,
+        {
+          ...input,
+          previousMeterReadingLiters:
+            input.previousMeterReadingLiters !== undefined
+              ? input.previousMeterReadingLiters
+              : existing.previous_meter_reading_liters,
+        },
+        readingId
+      );
+      resolvedVolume = resolved.volumeLiters;
+      meterReadingLiters = resolved.meterReadingLiters;
+      previousMeterReadingLiters = resolved.previousMeterReadingLiters;
+      intervalDays = resolved.intervalDays;
+    }
+
+    const activityContext =
+      input.activityContext !== undefined ? input.activityContext : existing.activity_context;
+    const peopleAtHome =
+      input.peopleAtHome !== undefined ? input.peopleAtHome : existing.people_at_home;
+
+    const validation = Reading.validateInput({
+      date: input.date,
+      volumeLiters: resolvedVolume,
+      nightFlowLph: Number(input.nightFlowLph),
+      notes: input.notes ?? '',
+      readingMode: mode,
+      meterReadingLiters,
+      previousMeterReadingLiters,
+      intervalDays,
+      activityContext,
+      peopleAtHome,
+    });
     if (!validation.valid) {
       throw new Error(validation.errors.join(' '));
     }
@@ -514,15 +783,23 @@ export class WaterDatabase {
     this.db
       .prepare(
         `UPDATE water_readings
-         SET date = ?, volume_liters = ?, night_flow_lph = ?, notes = ?, source = ?
+         SET date = ?, volume_liters = ?, night_flow_lph = ?, notes = ?, source = ?,
+             reading_mode = ?, meter_reading_liters = ?, previous_meter_reading_liters = ?,
+             interval_days = ?, activity_context = ?, people_at_home = ?
          WHERE id = ? AND user_id = ?`
       )
       .run(
         input.date,
-        Number(Number(input.volumeLiters).toFixed(1)),
+        Number(resolvedVolume.toFixed(1)),
         Number(Number(input.nightFlowLph).toFixed(1)),
         input.notes ?? '',
         input.source ?? existing.source,
+        mode,
+        meterReadingLiters,
+        previousMeterReadingLiters,
+        intervalDays,
+        activityContext,
+        peopleAtHome,
         readingId,
         userId
       );
@@ -531,29 +808,49 @@ export class WaterDatabase {
 
     const row = this.db
       .prepare('SELECT * FROM water_readings WHERE id = ? AND user_id = ?')
-      .get(readingId, userId) as {
-      id: number;
-      user_id: number;
-      meter_id: string;
-      date: string;
-      volume_liters: number;
-      night_flow_lph: number;
-      source: DataSource;
-      notes: string;
-      created_at: string;
-    };
+      .get(readingId, userId) as unknown as ReadingRow;
 
-    return new Reading({
-      id: row.id,
-      userId: row.user_id,
-      meterId: row.meter_id,
-      date: row.date,
-      volumeLiters: row.volume_liters,
-      nightFlowLph: row.night_flow_lph,
-      source: row.source,
-      notes: row.notes,
-      createdAt: row.created_at,
-    });
+    return this.mapReadingRow(row);
+  }
+
+  public updateReadingContext(
+    userId: number,
+    readingId: number,
+    patch: { activityContext: ActivityContext; peopleAtHome?: number | null }
+  ): Reading | null {
+    if (!ALLOWED_ACTIVITY_CONTEXTS.includes(patch.activityContext)) {
+      throw new Error('Invalid activity context option.');
+    }
+    if (patch.peopleAtHome !== undefined && patch.peopleAtHome !== null) {
+      const people = Number(patch.peopleAtHome);
+      if (!Number.isInteger(people) || people < 1 || people > 20) {
+        throw new Error('People at home must be a whole number between 1 and 20.');
+      }
+    }
+
+    const existing = this.db
+      .prepare('SELECT id, people_at_home FROM water_readings WHERE id = ? AND user_id = ?')
+      .get(readingId, userId) as { id: number; people_at_home: number | null } | undefined;
+    if (!existing) return null;
+
+    const nextPeople =
+      patch.peopleAtHome !== undefined ? patch.peopleAtHome : existing.people_at_home;
+
+    this.db
+      .prepare(
+        `UPDATE water_readings
+         SET activity_context = ?, people_at_home = ?
+         WHERE id = ? AND user_id = ?`
+      )
+      .run(patch.activityContext, nextPeople, readingId, userId);
+
+    this.recomputeAlertsForUser(userId);
+
+    const row = this.db
+      .prepare('SELECT * FROM water_readings WHERE id = ? AND user_id = ?')
+      .get(readingId, userId) as unknown as ReadingRow;
+
+    return this.mapReadingRow(row);
   }
 
   public deleteReading(userId: number, readingId: number): boolean {
@@ -581,18 +878,16 @@ export class WaterDatabase {
         ? generateSecondaryApartmentDataset(anchorDate)
         : generateDeterministicDemoDataset(anchorDate);
 
-    // Replace existing demo records so repeated clicks stay deterministic & clean,
-    // while preserving user-entered manual records!
     this.db.prepare("DELETE FROM water_readings WHERE user_id = ? AND source = 'demo'").run(userId);
 
     const insert = this.db.prepare(
-      `INSERT INTO water_readings (user_id, meter_id, date, volume_liters, night_flow_lph, source, notes)
-       VALUES (?, ?, ?, ?, ?, 'demo', ?)`
+      `INSERT INTO water_readings (user_id, meter_id, date, volume_liters, night_flow_lph, source, notes, reading_mode, interval_days, activity_context)
+       VALUES (?, ?, ?, ?, ?, 'demo', ?, 'daily', 1, '')`
     );
 
     const meterId = user.getMeterId();
     for (const item of dataset) {
-      insert.run(userId, meterId, item.date, item.volumeLiters, item.nightFlowLph, item.notes ?? '');
+      insert.run(userId, meterId, item.date, item.volumeLiters ?? 0, item.nightFlowLph, item.notes ?? '');
     }
 
     this.recomputeAlertsForUser(userId);
@@ -605,10 +900,8 @@ export class WaterDatabase {
     return Number(res.changes);
   }
 
-  public recomputeAlertsForUser(userId: number): void {
-    const readings = this.getReadingsForUser(userId);
-    const settings = this.getUserSettings(userId);
-
+  private runLeakAnalysis(userId: number, readings: Reading[], settings: UserSettings): LeakAnalysisResult {
+    const user = this.getUserById(userId);
     const predictor = new UsagePredictor(UsagePredictor.createStrategy(settings.forecastStrategy));
     const forecast = predictor.predict(readings, settings.forecastHorizonDays);
     const predictedByDate = new Map(forecast.historical.map((p) => [p.date, p.predictedLiters]));
@@ -621,11 +914,16 @@ export class WaterDatabase {
       historicalZThreshold: settings.historicalZThreshold,
     });
 
-    const observer = new SqliteAlertObserver();
-    detector.attach(observer);
-    detector.analyzeReadings(userId, readings, predictedByDate);
+    return detector.analyzeReadings(userId, readings, predictedByDate, {
+      householdSize: user?.householdSize,
+    });
+  }
 
-    // Preserve user's acknowledged/resolved decisions keyed by (date + ruleTriggered)
+  public recomputeAlertsForUser(userId: number): LeakAnalysisResult {
+    const readings = this.getReadingsForUser(userId);
+    const settings = this.getUserSettings(userId);
+    const analysis = this.runLeakAnalysis(userId, readings, settings);
+
     const existingRows = this.db
       .prepare('SELECT id, date, rule_triggered, status FROM alerts WHERE user_id = ?')
       .all(userId) as Array<{ id: number; date: string; rule_triggered: string; status: AlertStatus }>;
@@ -640,11 +938,13 @@ export class WaterDatabase {
     const insertAlert = this.db.prepare(
       `INSERT INTO alerts (
         user_id, date, risk_level, rule_triggered, reason,
-        expected_liters, actual_liters, night_flow_lph, recommended_action, status
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        expected_liters, expected_min_liters, expected_max_liters, difference_liters,
+        actual_liters, night_flow_lph, abnormal_pattern, activity_context,
+        recommended_action, status
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     );
 
-    for (const alert of observer.detected) {
+    for (const alert of analysis.generatedAlerts) {
       const priorStatus = statusMap.get(`${alert.date}::${alert.ruleTriggered}`) ?? 'Active';
       insertAlert.run(
         userId,
@@ -653,31 +953,25 @@ export class WaterDatabase {
         alert.ruleTriggered,
         alert.reason,
         alert.expectedLiters,
+        alert.expectedMinLiters,
+        alert.expectedMaxLiters,
+        alert.differenceLiters,
         alert.actualLiters,
         alert.nightFlowLph,
+        alert.abnormalPattern,
+        alert.activityContext,
         alert.recommendedAction,
         priorStatus
       );
     }
+
+    return analysis;
   }
 
   public getAlertsForUser(userId: number): AlertProps[] {
     const rows = this.db
       .prepare('SELECT * FROM alerts WHERE user_id = ? ORDER BY date DESC, id DESC')
-      .all(userId) as Array<{
-      id: number;
-      user_id: number;
-      date: string;
-      risk_level: Alert['riskLevel'];
-      rule_triggered: string;
-      reason: string;
-      expected_liters: number;
-      actual_liters: number;
-      night_flow_lph: number;
-      recommended_action: string;
-      status: AlertStatus;
-      created_at: string;
-    }>;
+      .all(userId) as unknown as AlertRow[];
 
     return rows.map((r) =>
       new Alert({
@@ -688,8 +982,13 @@ export class WaterDatabase {
         ruleTriggered: r.rule_triggered,
         reason: r.reason,
         expectedLiters: r.expected_liters,
+        expectedMinLiters: r.expected_min_liters,
+        expectedMaxLiters: r.expected_max_liters,
+        differenceLiters: r.difference_liters,
         actualLiters: r.actual_liters,
         nightFlowLph: r.night_flow_lph,
+        abnormalPattern: r.abnormal_pattern,
+        activityContext: r.activity_context,
         recommendedAction: r.recommended_action,
         status: r.status,
         createdAt: r.created_at,
@@ -775,6 +1074,16 @@ export class WaterDatabase {
     return this.getConservationGoal(userId);
   }
 
+  public getPendingContextForReading(
+    userId: number,
+    readingId: number
+  ): PendingContextReading | null {
+    const readings = this.getReadingsForUser(userId);
+    const settings = this.getUserSettings(userId);
+    const analysis = this.runLeakAnalysis(userId, readings, settings);
+    return analysis.pendingContextReadings.find((p) => p.readingId === readingId) ?? null;
+  }
+
   public getWorkspacePayload(
     userId: number,
     overrideStrategy?: ForecastMethodKey,
@@ -793,6 +1102,18 @@ export class WaterDatabase {
 
     const predictor = new UsagePredictor(UsagePredictor.createStrategy(strategyKey));
     const forecast = predictor.predict(readings, horizon);
+    const predictedByDate = new Map(forecast.historical.map((p) => [p.date, p.predictedLiters]));
+
+    const detector = new LeakDetector({
+      spikePercentThreshold: settings.spikePercentThreshold,
+      highRiskPercentThreshold: settings.highRiskPercentThreshold,
+      nightFlowThresholdLph: settings.nightFlowThresholdLph,
+      consecutiveAbnormalDays: settings.consecutiveAbnormalDays,
+      historicalZThreshold: settings.historicalZThreshold,
+    });
+    const analysis = detector.analyzeReadings(userId, readings, predictedByDate, {
+      householdSize: user.householdSize,
+    });
 
     const alerts = this.getAlertsForUser(userId);
     const activeAlerts = alerts.filter((a) => a.status === 'Active');
@@ -832,6 +1153,7 @@ export class WaterDatabase {
         overallRiskLevel,
         activeAlertsCount: activeAlerts.length,
         lastAnalyzedDate: readings.length > 0 ? readings[readings.length - 1].date : null,
+        pendingContextReadings: analysis.pendingContextReadings,
       },
       alerts,
       conservation,

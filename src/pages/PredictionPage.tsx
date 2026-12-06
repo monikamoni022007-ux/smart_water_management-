@@ -59,27 +59,27 @@ export function PredictionPage({
           data: actualSeries,
           borderColor: '#0284C7',
           backgroundColor: 'rgba(2, 132, 199, 0.06)',
-          borderWidth: 2,
+          borderWidth: 1.75,
           pointRadius: 0,
-          pointHoverRadius: 5,
+          pointHoverRadius: 4.5,
           pointHoverBackgroundColor: '#0284C7',
           pointHoverBorderColor: '#FFFFFF',
           pointHoverBorderWidth: 2,
-          tension: 0.25,
+          tension: 0.16,
           spanGaps: false,
         },
         {
           label: 'Expected Usage (L)',
           data: predictedSeries,
           borderColor: '#0F766E',
-          borderDash: [6, 4],
-          borderWidth: 2,
+          borderDash: [5, 4],
+          borderWidth: 1.75,
           pointRadius: 0,
-          pointHoverRadius: 5,
+          pointHoverRadius: 4.5,
           pointHoverBackgroundColor: '#0F766E',
           pointHoverBorderColor: '#FFFFFF',
           pointHoverBorderWidth: 2,
-          tension: 0.25,
+          tension: 0.16,
         },
       ],
     };
@@ -88,10 +88,7 @@ export function PredictionPage({
   const combinedChartOptions = useMemo(
     () => ({
       plugins: {
-        legend: {
-          position: 'top' as const,
-          align: 'end' as const,
-        },
+        legend: { display: false },
         tooltip: {
           callbacks: {
             label: (ctx: { dataset: { label?: string }; parsed: { y: number | null } }) =>
@@ -104,11 +101,12 @@ export function PredictionPage({
       scales: {
         y: {
           beginAtZero: false,
+          grace: '8%',
           border: { display: false },
-          grid: { color: '#EEF2F6' },
+          grid: { color: '#F1F5F9' },
           ticks: {
             color: '#64748B',
-            font: { family: '"IBM Plex Mono", monospace', size: 11 },
+            font: { family: '"DM Sans", sans-serif', size: 11 },
             callback: (val: string | number) => `${val} L`,
           },
         },
@@ -118,7 +116,7 @@ export function PredictionPage({
           ticks: {
             color: '#64748B',
             maxTicksLimit: 9,
-            font: { family: '"IBM Plex Mono", monospace', size: 11 },
+            font: { family: '"DM Sans", sans-serif', size: 11 },
           },
         },
       },
@@ -128,7 +126,7 @@ export function PredictionPage({
 
   if (forecast.historical.length === 0) {
     return (
-      <div className="surface-card p-10 text-center max-w-xl mx-auto mt-8">
+      <div className="panel-soft p-10 text-center max-w-xl mx-auto mt-8">
         <h2 className="font-display text-lg font-semibold text-[#0F172A]">No Readings Available Yet</h2>
         <p className="text-sm text-slate-600 mt-1.5 leading-relaxed">
           Add daily water readings or load sample data on the Water Usage page to generate household predictions.
@@ -138,26 +136,28 @@ export function PredictionPage({
   }
 
   return (
-    <div className="space-y-6">
-      {/* Outlook Summary & Controls */}
-      <section className="surface-card p-6 space-y-5">
-        <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-5">
-          <div className="flex flex-wrap items-baseline gap-8">
+    <div className="space-y-8">
+      {/* Unboxed Outlook Summary & Controls */}
+      <section className="pb-6 border-b border-slate-200 space-y-4">
+        <div className="flex flex-col lg:flex-row lg:items-end lg:justify-between gap-5">
+          <div className="flex flex-wrap items-baseline gap-8 sm:gap-10">
             <div>
               <div className="text-xs font-medium text-slate-500">Expected Tomorrow</div>
-              <div className="font-mono-tabular text-[26px] leading-tight font-semibold text-[#0F766E] mt-1 whitespace-nowrap">
-                {forecast.nextDayPredictedLiters.toLocaleString()} L
+              <div className="font-display tabular-nums text-[28px] leading-tight font-semibold text-[#0F766E] mt-1 whitespace-nowrap">
+                {forecast.nextDayPredictedLiters.toLocaleString()}
+                <span className="text-sm font-normal text-slate-400 ml-1">L</span>
               </div>
             </div>
             <div>
               <div className="text-xs font-medium text-slate-500">Expected Next {activeHorizon} Days</div>
-              <div className="font-mono-tabular text-[26px] leading-tight font-semibold text-[#0F172A] mt-1 whitespace-nowrap">
-                {Math.round(forecast.horizonTotalPredictedLiters).toLocaleString()} L
+              <div className="font-display tabular-nums text-[28px] leading-tight font-semibold text-[#0F172A] mt-1 whitespace-nowrap">
+                {Math.round(forecast.horizonTotalPredictedLiters).toLocaleString()}
+                <span className="text-sm font-normal text-slate-400 ml-1">L</span>
               </div>
             </div>
             <div>
               <div className="text-xs font-medium text-slate-500">Daily Trend</div>
-              <div className="font-mono-tabular text-sm font-medium text-slate-700 mt-2 whitespace-nowrap">
+              <div className="tabular-nums text-sm font-semibold text-slate-700 mt-2 whitespace-nowrap">
                 {forecast.slopeLitersPerDay >= 0 ? '+' : ''}
                 {forecast.slopeLitersPerDay} L/day
               </div>
@@ -166,8 +166,8 @@ export function PredictionPage({
 
           <div className="flex flex-wrap items-center gap-4">
             <div>
-              <span className="block text-[11px] font-medium text-slate-500 mb-1.5">Prediction Method</span>
-              <div className="inline-flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-md max-w-full">
+              <span className="block text-[11px] font-medium text-slate-500 mb-1">Prediction Method</span>
+              <div className="inline-flex flex-wrap items-center gap-0.5 p-0.5 bg-slate-100 rounded-md max-w-full">
                 <button
                   type="button"
                   disabled={updatingConfig}
@@ -196,8 +196,8 @@ export function PredictionPage({
             </div>
 
             <div>
-              <span className="block text-[11px] font-medium text-slate-500 mb-1.5">Time Range</span>
-              <div className="inline-flex items-center gap-1 p-1 bg-slate-100 rounded-md">
+              <span className="block text-[11px] font-medium text-slate-500 mb-1">Time Range</span>
+              <div className="inline-flex items-center gap-0.5 p-0.5 bg-slate-100 rounded-md">
                 {[7, 14, 30].map((days) => (
                   <button
                     key={days}
@@ -218,63 +218,74 @@ export function PredictionPage({
           </div>
         </div>
         {configError && (
-          <div className="p-3 text-xs text-[#DC2626] bg-red-50/90 border border-red-200 rounded-md" role="alert">
+          <div className="p-3 text-xs text-[#DC2626] bg-red-50 border border-red-200 rounded-md" role="alert">
             {configError}
           </div>
         )}
       </section>
 
-      {/* Split Analytics Chart + Side-by-Side Forecast Table */}
-      <section className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
-        <div className="lg:col-span-8 surface-card p-6 flex flex-col">
-          <div className="mb-4">
-            <h2 className="font-display text-base font-semibold text-[#0F172A]">
-              Actual vs Expected Water Usage
-            </h2>
-            <p className="text-xs text-slate-500 mt-0.5">
-              Blue shows past household usage; the dashed teal line shows estimated usage for past and upcoming days.
-            </p>
+      {/* Main Split: Chart Left, Daily Estimates Right */}
+      <section className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
+        <div className="lg:col-span-8 space-y-4">
+          <div className="flex flex-wrap items-end justify-between gap-3">
+            <div>
+              <h2 className="font-display text-base font-semibold text-[#0F172A]">
+                Actual vs Expected Water Usage
+              </h2>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Blue shows past household usage; the dashed teal line shows estimated usage for past and upcoming days.
+              </p>
+            </div>
+            <div className="flex items-center gap-4 text-xs text-slate-600">
+              <span className="inline-flex items-center gap-2 whitespace-nowrap">
+                <span className="w-3.5 h-0.5 bg-[#0284C7] inline-block" aria-hidden="true" />
+                <span>Actual</span>
+              </span>
+              <span className="inline-flex items-center gap-2 whitespace-nowrap">
+                <span className="w-3.5 border-t-2 border-dashed border-[#0F766E] inline-block" aria-hidden="true" />
+                <span>Expected</span>
+              </span>
+            </div>
           </div>
-          <div className="flex-1 min-h-[280px]">
-            <ChartCanvas
-              type="line"
-              data={combinedChartData}
-              heightClass="h-80"
-              testId="prediction-main-chart"
-              ariaLabel="Actual versus expected water usage and forecast"
-              options={combinedChartOptions}
-            />
-          </div>
+
+          <ChartCanvas
+            type="line"
+            data={combinedChartData}
+            heightClass="h-80"
+            testId="prediction-main-chart"
+            ariaLabel="Actual versus expected water usage and forecast"
+            options={combinedChartOptions}
+          />
         </div>
 
-        <div className="lg:col-span-4 surface-card overflow-hidden flex flex-col">
-          <div className="px-5 py-4 border-b border-slate-200/80">
-            <h3 className="font-display text-base font-semibold text-[#0F172A]">
+        <div className="lg:col-span-4 panel-bordered overflow-hidden">
+          <div className="px-4 py-3.5 border-b border-slate-200 bg-slate-50/70">
+            <h3 className="font-display text-sm font-semibold text-[#0F172A]">
               Daily Estimates (Next {activeHorizon} Days)
             </h3>
             <p className="text-xs text-slate-500 mt-0.5">
               Expected range based on past daily variation
             </p>
           </div>
-          <div className="overflow-y-auto max-h-[340px] flex-1">
+          <div className="overflow-y-auto max-h-[330px]">
             <table className="w-full text-left border-collapse">
-              <thead className="sticky top-0 bg-slate-50/95 backdrop-blur-xs">
-                <tr className="border-b border-slate-200/80 text-xs font-medium text-slate-500">
-                  <th className="py-2.5 px-4">Date</th>
-                  <th className="py-2.5 px-4 text-right">Expected</th>
-                  <th className="py-2.5 px-4 text-right">Range</th>
+              <thead className="sticky top-0 bg-white border-b border-slate-200">
+                <tr className="text-xs font-medium text-slate-500">
+                  <th className="py-2 px-4">Date</th>
+                  <th className="py-2 px-4 text-right">Expected</th>
+                  <th className="py-2 px-4 text-right">Range</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 text-sm">
                 {forecast.future.map((f) => (
                   <tr key={f.date} className="hover:bg-slate-50/70">
-                    <td className="py-2 px-4 font-mono-tabular text-xs text-[#0F172A] whitespace-nowrap">
+                    <td className="py-2 px-4 tabular-nums text-xs text-[#0F172A] whitespace-nowrap">
                       {f.date}
                     </td>
-                    <td className="py-2 px-4 text-right font-mono-tabular font-semibold text-[#0F766E] whitespace-nowrap">
+                    <td className="py-2 px-4 text-right tabular-nums text-xs font-semibold text-[#0F766E] whitespace-nowrap">
                       {f.predictedLiters.toLocaleString()} L
                     </td>
-                    <td className="py-2 px-4 text-right font-mono-tabular text-xs text-slate-500 whitespace-nowrap">
+                    <td className="py-2 px-4 text-right tabular-nums text-xs text-slate-500 whitespace-nowrap">
                       {Math.round(f.lowerBoundLiters)}–{Math.round(f.upperBoundLiters)} L
                     </td>
                   </tr>
@@ -285,20 +296,20 @@ export function PredictionPage({
         </div>
       </section>
 
-      {/* Collapsible Plain-Language Calculation Notes */}
-      <details className="surface-card p-5">
-        <summary className="text-xs font-semibold text-slate-700 cursor-pointer select-none">
+      {/* Collapsible Explanation */}
+      <details className="pt-4 border-t border-slate-200">
+        <summary className="text-xs font-semibold text-slate-700 cursor-pointer select-none hover:text-[#0F172A]">
           How is this prediction calculated?
         </summary>
-        <div className="mt-3 space-y-2.5 text-xs text-slate-600 leading-relaxed">
+        <div className="mt-3 space-y-2 text-xs text-slate-600 leading-relaxed max-w-3xl">
           <p>{forecast.explanation}</p>
-          <div className="p-3 bg-slate-50 border border-slate-200/80 rounded-md font-mono-tabular text-[#0F172A]">
+          <div className="p-3 bg-slate-50 border border-slate-200 rounded-md font-mono-tabular text-[#0F172A]">
             {forecast.formulaSummary}
           </div>
           <p>
-            Average error on past days: <span className="font-mono-tabular">{forecast.maeLiters} L</span> (MAE) ·{' '}
+            Average error on past days: <span className="tabular-nums font-medium">{forecast.maeLiters} L</span> (MAE) ·{' '}
             Daily trend:{' '}
-            <span className="font-mono-tabular">
+            <span className="tabular-nums font-medium">
               {forecast.slopeLitersPerDay >= 0 ? '+' : ''}
               {forecast.slopeLitersPerDay} L/day
             </span>

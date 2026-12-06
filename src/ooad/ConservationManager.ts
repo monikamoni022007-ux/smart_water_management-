@@ -63,8 +63,9 @@ export class ConservationManager {
     const recentThirtyDayTotalLiters = Number(
       recent30.reduce((sum, r) => sum + r.volumeLiters, 0).toFixed(1)
     );
+    const recentCoveredDays = recent30.reduce((sum, r) => sum + r.intervalDays, 0);
     const currentAvgDailyLiters =
-      recent30.length > 0 ? Number((recentThirtyDayTotalLiters / recent30.length).toFixed(1)) : 0;
+      recentCoveredDays > 0 ? Number((recentThirtyDayTotalLiters / recentCoveredDays).toFixed(1)) : 0;
 
     const monthlyLimitRemainingLiters = Number(
       (goal.monthlyLimitLiters - recentThirtyDayTotalLiters).toFixed(1)
@@ -74,7 +75,9 @@ export class ConservationManager {
         ? Number(((recentThirtyDayTotalLiters / goal.monthlyLimitLiters) * 100).toFixed(1))
         : 0;
 
-    const daysWithinDailyTarget = recent30.filter((r) => r.volumeLiters <= goal.dailyTargetLiters).length;
+    const daysWithinDailyTarget = recent30.filter(
+      (r) => r.getDailyVolumeLiters() <= goal.dailyTargetLiters
+    ).length;
     const totalEvaluatedDays = recent30.length;
     const targetAdherencePercent =
       totalEvaluatedDays > 0 ? Number(((daysWithinDailyTarget / totalEvaluatedDays) * 100).toFixed(1)) : 0;
@@ -83,22 +86,25 @@ export class ConservationManager {
     const afterReadings = sorted.filter((r) => r.date >= goal.actionStartDate);
 
     const hasReadings = sorted.length > 0;
+    const beforeDays = beforeReadings.reduce((s, r) => s + r.intervalDays, 0);
+    const afterDays = afterReadings.reduce((s, r) => s + r.intervalDays, 0);
+
     const beforeAvgLiters = !hasReadings
       ? 0
-      : beforeReadings.length > 0
-      ? Number((beforeReadings.reduce((s, r) => s + r.volumeLiters, 0) / beforeReadings.length).toFixed(1))
+      : beforeDays > 0
+      ? Number((beforeReadings.reduce((s, r) => s + r.volumeLiters, 0) / beforeDays).toFixed(1))
       : goal.baselineDailyLiters;
 
     const afterAvgLiters = !hasReadings
       ? 0
-      : afterReadings.length > 0
-      ? Number((afterReadings.reduce((s, r) => s + r.volumeLiters, 0) / afterReadings.length).toFixed(1))
+      : afterDays > 0
+      ? Number((afterReadings.reduce((s, r) => s + r.volumeLiters, 0) / afterDays).toFixed(1))
       : currentAvgDailyLiters;
 
     const estimatedDailySavingsLiters = hasReadings
       ? Number((beforeAvgLiters - afterAvgLiters).toFixed(1))
       : 0;
-    const activePeriodDays = hasReadings ? Math.max(afterReadings.length, recent30.length) : 0;
+    const activePeriodDays = hasReadings ? Math.max(afterDays, recentCoveredDays) : 0;
     const estimatedTotalSavedLiters = hasReadings
       ? Number(Math.max(0, estimatedDailySavingsLiters * activePeriodDays).toFixed(1))
       : 0;

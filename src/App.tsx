@@ -9,15 +9,16 @@ import { MonitoringPage } from './pages/MonitoringPage';
 import { PredictionPage } from './pages/PredictionPage';
 import { ReportsPage } from './pages/ReportsPage';
 import {
+  ActivityContext,
   AlertStatus,
   ConservationGoal,
-  DataSource,
   ForecastMethodKey,
+  PendingContextReading,
   UserAccount,
   UserSettings,
   WorkspacePayload,
 } from './types/api';
-import { api } from './utils/apiClient';
+import { api, SaveReadingPayload } from './utils/apiClient';
 
 const PAGE_TITLES: Record<PageId, { title: string; subtitle: string }> = {
   dashboard: {
@@ -109,27 +110,26 @@ export default function App() {
     await loadAll(activeUserId, strategyOverride, horizonOverride);
   }
 
-  async function handleAddReading(payload: {
-    date: string;
-    volumeLiters: number;
-    nightFlowLph: number;
-    notes: string;
-  }) {
-    await api.addReading(activeUserId, payload);
+  async function handleAddReading(payload: SaveReadingPayload): Promise<PendingContextReading | null> {
+    const res = await api.addReading(activeUserId, payload);
     await refreshWorkspace();
+    return res.pendingContext ?? null;
   }
 
   async function handleUpdateReading(
     id: number,
-    payload: {
-      date: string;
-      volumeLiters: number;
-      nightFlowLph: number;
-      notes: string;
-      source: DataSource;
-    }
+    payload: SaveReadingPayload
+  ): Promise<PendingContextReading | null> {
+    const res = await api.updateReading(activeUserId, id, payload);
+    await refreshWorkspace();
+    return res.pendingContext ?? null;
+  }
+
+  async function handleSubmitReadingContext(
+    readingId: number,
+    payload: { activityContext: ActivityContext; peopleAtHome?: number | null }
   ) {
-    await api.updateReading(activeUserId, id, payload);
+    await api.updateReadingContext(activeUserId, readingId, payload);
     await refreshWorkspace();
   }
 
@@ -200,19 +200,19 @@ export default function App() {
 
   if (loading && !workspace) {
     return (
-      <div className="min-h-screen bg-[#F6F8FB] flex">
-        <div className="hidden lg:block w-[248px] bg-[#FBFBFC] border-r border-slate-200/90 p-5 space-y-6">
-          <div className="h-7 w-32 bg-slate-200/70 rounded animate-pulse" />
+      <div className="min-h-screen bg-white flex">
+        <div className="hidden lg:block w-[236px] bg-[#F9FAFB] border-r border-slate-200 p-5 space-y-6">
+          <div className="h-6 w-28 bg-slate-200/70 rounded animate-pulse" />
           <div className="space-y-2 pt-2">
             {[1, 2, 3, 4, 5, 6].map((i) => (
               <div key={i} className="h-8 bg-slate-200/50 rounded-md animate-pulse" />
             ))}
           </div>
         </div>
-        <div className="flex-1 p-6 sm:p-8 max-w-[1200px] w-full mx-auto space-y-6">
-          <div className="h-7 w-48 bg-slate-200/70 rounded animate-pulse" />
-          <div className="surface-card h-28 animate-pulse" />
-          <div className="surface-card h-72 animate-pulse" />
+        <div className="flex-1 p-6 sm:p-10 max-w-[1120px] w-full mx-auto space-y-8">
+          <div className="h-7 w-48 bg-slate-100 rounded animate-pulse" />
+          <div className="h-24 bg-slate-50 border border-slate-200/70 rounded-md animate-pulse" />
+          <div className="h-72 bg-slate-50 border border-slate-200/70 rounded-md animate-pulse" />
         </div>
       </div>
     );
@@ -220,8 +220,8 @@ export default function App() {
 
   if (error && !workspace) {
     return (
-      <div className="min-h-screen bg-[#F6F8FB] flex items-center justify-center p-6">
-        <div className="surface-card p-8 max-w-md text-center space-y-3">
+      <div className="min-h-screen bg-white flex items-center justify-center p-6">
+        <div className="panel-bordered p-8 max-w-md text-center space-y-3">
           <h1 className="font-display text-lg font-semibold text-[#0F172A]">Connection Error</h1>
           <p className="text-sm text-slate-600 leading-relaxed">{error}</p>
           <button
@@ -231,7 +231,7 @@ export default function App() {
               window.localStorage.setItem('aqualedger_user_id', '1');
               loadAll(1);
             }}
-            className="px-4 py-2 text-xs font-medium text-white bg-[#0F766E] rounded-md hover:bg-[#0D625B] shadow-xs"
+            className="px-4 py-2 text-xs font-medium text-white bg-[#0F766E] rounded-md hover:bg-[#0D625B]"
           >
             Reload
           </button>
@@ -247,7 +247,7 @@ export default function App() {
   const activeHorizon = horizonOverride ?? workspace.settings.forecastHorizonDays;
 
   return (
-    <div className="min-h-screen bg-[#F6F8FB] flex">
+    <div className="min-h-screen bg-white flex">
       <Sidebar
         activePage={activePage}
         onNavigate={setActivePage}
@@ -260,7 +260,7 @@ export default function App() {
       />
 
       <div className="flex-1 flex flex-col min-w-0">
-        <header className="h-16 bg-white/95 backdrop-blur-xs border-b border-slate-200/80 px-4 sm:px-8 flex items-center justify-between gap-4 shrink-0 sticky top-0 z-20">
+        <header className="h-14 bg-white border-b border-slate-200/80 px-4 sm:px-8 flex items-center justify-between gap-4 shrink-0 sticky top-0 z-20">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
@@ -270,11 +270,13 @@ export default function App() {
             >
               <Menu className="w-5 h-5" />
             </button>
-            <div className="min-w-0">
-              <h1 className="font-display text-[17px] font-semibold text-[#0F172A] tracking-tight truncate">
+            <div className="flex items-baseline gap-3 min-w-0">
+              <h1 className="font-display text-[16px] font-semibold text-[#0F172A] tracking-tight truncate">
                 {currentMeta.title}
               </h1>
-              <p className="hidden sm:block text-xs text-slate-500 truncate">{currentMeta.subtitle}</p>
+              <span className="hidden md:inline text-xs text-slate-400 truncate">
+                {currentMeta.subtitle}
+              </span>
             </div>
           </div>
 
@@ -282,7 +284,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => setActivePage('monitoring')}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-[#0F766E] rounded-md shadow-xs hover:bg-[#0D625B] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F766E]/35 whitespace-nowrap"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-[#0F766E] rounded-md hover:bg-[#0D625B] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F766E]/35 whitespace-nowrap"
             >
               <Plus className="w-3.5 h-3.5" aria-hidden="true" />
               <span>Add Reading</span>
@@ -290,9 +292,9 @@ export default function App() {
           </div>
         </header>
 
-        <main className="flex-1 px-4 py-6 sm:px-8 sm:py-7 max-w-[1200px] w-full mx-auto">
+        <main className="flex-1 px-4 py-6 sm:px-8 sm:py-8 max-w-[1120px] w-full mx-auto">
           {error && (
-            <div className="mb-5 p-3.5 text-xs text-[#DC2626] bg-red-50/90 border border-red-200 rounded-md" role="alert">
+            <div className="mb-6 p-3.5 text-xs text-[#DC2626] bg-red-50/90 border border-red-200 rounded-md" role="alert">
               {error}
             </div>
           )}
@@ -302,6 +304,7 @@ export default function App() {
               workspace={workspace}
               onNavigate={setActivePage}
               onAcknowledgeAlert={(id) => handleUpdateAlertStatus(id, 'Acknowledged')}
+              onSubmitReadingContext={handleSubmitReadingContext}
               onLoadDemo={handleLoadDemo}
             />
           )}
@@ -311,6 +314,7 @@ export default function App() {
               workspace={workspace}
               onAddReading={handleAddReading}
               onUpdateReading={handleUpdateReading}
+              onSubmitReadingContext={handleSubmitReadingContext}
               onDeleteReading={handleDeleteReading}
               onLoadDemo={handleLoadDemo}
               onClearDemo={handleClearDemo}
@@ -331,6 +335,7 @@ export default function App() {
               workspace={workspace}
               onUpdateThresholds={handleUpdateThresholds}
               onUpdateAlertStatus={handleUpdateAlertStatus}
+              onSubmitReadingContext={handleSubmitReadingContext}
             />
           )}
 

@@ -1,7 +1,11 @@
 import {
+  ActivityContext,
   AlertStatus,
   ConservationGoal,
   ForecastMethodKey,
+  PendingContextReading,
+  ReadingItem,
+  ReadingMode,
   UserAccount,
   UserSettings,
   WorkspacePayload,
@@ -32,6 +36,20 @@ function dedupeMutation<T>(key: string, runner: () => Promise<T>): Promise<T> {
   });
   inFlightMutations.set(key, promise);
   return promise;
+}
+
+export interface SaveReadingPayload {
+  date: string;
+  readingMode?: ReadingMode;
+  volumeLiters?: number;
+  meterReadingLiters?: number | null;
+  previousMeterReadingLiters?: number | null;
+  intervalDays?: number;
+  nightFlowLph: number;
+  notes: string;
+  source?: string;
+  activityContext?: ActivityContext;
+  peopleAtHome?: number | null;
 }
 
 export const api = {
@@ -72,21 +90,37 @@ export const api = {
     return request<WorkspacePayload>(`/api/workspace${qs ? `?${qs}` : ''}`, { signal }, userId);
   },
 
-  addReading: (
-    userId: number,
-    payload: { date: string; volumeLiters: number; nightFlowLph: number; notes: string }
-  ) =>
-    dedupeMutation(`add:${userId}:${payload.date}:${payload.volumeLiters}:${payload.nightFlowLph}`, () =>
-      request('/api/readings', { method: 'POST', body: JSON.stringify(payload) }, userId)
+  addReading: (userId: number, payload: SaveReadingPayload) =>
+    dedupeMutation(
+      `add:${userId}:${payload.date}:${payload.readingMode ?? 'daily'}:${payload.meterReadingLiters ?? payload.volumeLiters}`,
+      () =>
+        request<{ reading: ReadingItem; pendingContext: PendingContextReading | null }>(
+          '/api/readings',
+          { method: 'POST', body: JSON.stringify(payload) },
+          userId
+        )
     ),
 
-  updateReading: (
+  updateReading: (userId: number, id: number, payload: SaveReadingPayload) =>
+    dedupeMutation(`put:${userId}:${id}`, () =>
+      request<{ reading: ReadingItem; pendingContext: PendingContextReading | null }>(
+        `/api/readings/${id}`,
+        { method: 'PUT', body: JSON.stringify(payload) },
+        userId
+      )
+    ),
+
+  updateReadingContext: (
     userId: number,
     id: number,
-    payload: { date: string; volumeLiters: number; nightFlowLph: number; notes: string; source?: string }
+    payload: { activityContext: ActivityContext; peopleAtHome?: number | null }
   ) =>
-    dedupeMutation(`put:${userId}:${id}`, () =>
-      request(`/api/readings/${id}`, { method: 'PUT', body: JSON.stringify(payload) }, userId)
+    dedupeMutation(`ctx:${userId}:${id}:${payload.activityContext}`, () =>
+      request<{ reading: ReadingItem }>(
+        `/api/readings/${id}/context`,
+        { method: 'PATCH', body: JSON.stringify(payload) },
+        userId
+      )
     ),
 
   deleteReading: (userId: number, id: number) =>

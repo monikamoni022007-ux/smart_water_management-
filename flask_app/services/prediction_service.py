@@ -73,42 +73,43 @@ class LinearRegressionForecaster(Forecaster):
 
         if len(sorted_r) == 1:
             only = sorted_r[0]
+            only_daily = only.get_daily_volume_liters()
             last_dt = date.fromisoformat(only.date)
             historical = [{
                 "date": only.date,
-                "actual_liters": only.volume_liters,
-                "predicted_liters": only.volume_liters,
+                "actual_liters": only_daily,
+                "predicted_liters": only_daily,
                 "deviation_liters": 0.0,
                 "deviation_percent": 0.0,
                 "source": only.source,
             }]
             future = [{
                 "date": (last_dt + timedelta(days=i + 1)).isoformat(),
-                "predicted_liters": only.volume_liters,
-                "lower_bound_liters": round(only.volume_liters * 0.9, 1),
-                "upper_bound_liters": round(only.volume_liters * 1.1, 1),
+                "predicted_liters": only_daily,
+                "lower_bound_liters": round(only_daily * 0.9, 1),
+                "upper_bound_liters": round(only_daily * 1.1, 1),
             } for i in range(horizon_days)]
             return {
                 "method_key": self.method_key,
                 "method_name": self.name,
                 "explanation": self.explain(),
-                "formula_summary": f"y = {only.volume_liters:.1f} L (single baseline reading)",
+                "formula_summary": f"y = {only_daily:.1f} L (single baseline reading)",
                 "historical": historical,
                 "future": future,
-                "next_day_predicted_liters": only.volume_liters,
-                "horizon_total_predicted_liters": round(only.volume_liters * horizon_days, 1),
+                "next_day_predicted_liters": only_daily,
+                "horizon_total_predicted_liters": round(only_daily * horizon_days, 1),
                 "mae_liters": 0.0,
                 "rmse_liters": 0.0,
                 "slope_liters_per_day": 0.0,
                 "r_squared": None,
             }
 
-        vols = sorted(r.volume_liters for r in sorted_r)
+        vols = sorted(r.get_daily_volume_liters() for r in sorted_r)
         q1 = vols[int(len(vols) * 0.25)]
         q3 = vols[int(len(vols) * 0.75)]
         iqr = max(q3 - q1, 1.0)
         upper_fence = q3 + 1.5 * iqr
-        y_fit = [min(r.volume_liters, upper_fence) for r in sorted_r]
+        y_fit = [min(r.get_daily_volume_liters(), upper_fence) for r in sorted_r]
         n = len(sorted_r)
 
         if HAS_ML_LIBS:
@@ -139,13 +140,14 @@ class LinearRegressionForecaster(Forecaster):
 
         historical: List[Dict] = []
         for i, r in enumerate(sorted_r):
+            daily_actual = r.get_daily_volume_liters()
             trend = max(intercept + slope * i, 10.0)
             predicted = round(trend * dow_factor[r.day_of_week()], 1)
-            dev = round(r.volume_liters - predicted, 1)
+            dev = round(daily_actual - predicted, 1)
             dev_pct = round((dev / predicted) * 100.0, 1) if predicted > 0 else 0.0
             historical.append({
                 "date": r.date,
-                "actual_liters": r.volume_liters,
+                "actual_liters": daily_actual,
                 "predicted_liters": predicted,
                 "deviation_liters": dev,
                 "deviation_percent": dev_pct,
@@ -223,7 +225,7 @@ class MovingAverageForecaster(Forecaster):
                 "r_squared": None,
             }
 
-        vols = [r.volume_liters for r in sorted_r]
+        vols = [r.get_daily_volume_liters() for r in sorted_r]
         if HAS_ML_LIBS:
             series = pd.Series(vols, dtype=float)
             median = float(series.median())
@@ -235,19 +237,20 @@ class MovingAverageForecaster(Forecaster):
 
         historical: List[Dict] = []
         for idx, r in enumerate(sorted_r):
+            daily_actual = r.get_daily_volume_liters()
             if idx == 0:
-                predicted = r.volume_liters
+                predicted = daily_actual
             else:
                 start = max(0, idx - self.window_size)
                 window = dampened[start:idx]
                 w_sum = sum(window[j] * (j + 1) for j in range(len(window)))
                 w_tot = sum(j + 1 for j in range(len(window)))
                 predicted = round(w_sum / w_tot, 1)
-            dev = round(r.volume_liters - predicted, 1)
+            dev = round(daily_actual - predicted, 1)
             dev_pct = round((dev / predicted) * 100.0, 1) if predicted > 0 else 0.0
             historical.append({
                 "date": r.date,
-                "actual_liters": r.volume_liters,
+                "actual_liters": daily_actual,
                 "predicted_liters": predicted,
                 "deviation_liters": dev,
                 "deviation_percent": dev_pct,
@@ -258,7 +261,7 @@ class MovingAverageForecaster(Forecaster):
         tail = dampened[-self.window_size:]
         tail_w_sum = sum(tail[j] * (j + 1) for j in range(len(tail)))
         tail_w_tot = sum(j + 1 for j in range(len(tail)))
-        base_next = tail_w_sum / tail_w_tot if tail_w_tot > 0 else sorted_r[-1].volume_liters
+        base_next = tail_w_sum / tail_w_tot if tail_w_tot > 0 else sorted_r[-1].get_daily_volume_liters()
 
         prev_window = dampened[-self.window_size * 2:-self.window_size]
         prev_avg = sum(prev_window) / len(prev_window) if prev_window else base_next

@@ -6,11 +6,43 @@ import { WaterMeter } from './WaterMeter';
 import { LinearRegressionForecaster, MovingAverageForecaster } from './Forecaster';
 import { UsagePredictor } from './UsagePredictor';
 import { Alert, AlertObserver } from './Alert';
-import { LeakDetector } from './LeakDetector';
+import { LeakDetector, computeOccupancyFactor } from './LeakDetector';
 import { ConservationManager } from './ConservationManager';
 import { generateDeterministicDemoDataset } from './DemoData';
 
-test('Reading validation rejects empty, negative, or out-of-range inputs', () => {
+function makeReading(
+  id: number,
+  date: string,
+  volumeLiters: number,
+  nightFlowLph = 2.5,
+  extra: Partial<ConstructorParameters<typeof Reading>[0]> = {}
+): Reading {
+  return new Reading({
+    id,
+    userId: 1,
+    meterId: 'WM-0001',
+    date,
+    volumeLiters,
+    nightFlowLph,
+    source: 'manual',
+    notes: '',
+    ...extra,
+  });
+}
+
+function buildBaselineHistory(days = 14, baseVolume = 310): Reading[] {
+  const readings: Reading[] = [];
+  for (let i = 0; i < days; i++) {
+    const d = new Date('2026-11-01T12:00:00Z');
+    d.setUTCDate(d.getUTCDate() + i);
+    const iso = d.toISOString().slice(0, 10);
+    const vol = baseVolume + ((i % 3) - 1) * 10;
+    readings.push(makeReading(i + 1, iso, vol, 2.5));
+  }
+  return readings;
+}
+
+test('Reading validation rejects empty, negative, or out-of-range inputs and accepts missing optional info', () => {
   const bad1 = Reading.validateInput({ date: 'invalid', volumeLiters: -10, nightFlowLph: 2 });
   assert.equal(bad1.valid, false);
   assert.ok(bad1.errors.length >= 2);
@@ -18,24 +50,74 @@ test('Reading validation rejects empty, negative, or out-of-range inputs', () =>
   const bad2 = Reading.validateInput({ date: '2026-11-18', volumeLiters: 0, nightFlowLph: -1 });
   assert.equal(bad2.valid, false);
 
-  const good = Reading.validateInput({ date: '2026-11-18', volumeLiters: 310, nightFlowLph: 2.5 });
+  // Scenario 6: Missing optional activity information works cleanly
+  const good = Reading.validateInput({
+    date: '2026-11-18',
+    volumeLiters: 310,
+    nightFlowLph: 2.5,
+    activityContext: '',
+    peopleAtHome: null,
+    notes: '',
+  });
   assert.equal(good.valid, true);
+
+  // Cumulative validation rejects decreasing meter reading
+  const badMeter = Reading.validateInput({
+    date: '2026-11-18',
+    readingMode: 'cumulative',
+    meterReadingLiters: 10200,
+    previousMeterReadingLiters: 10300,
+    nightFlowLph: 2.5,
+  });
+  assert.equal(badMeter.valid, false);
 });
 
-test('WaterMeter and FlowSensor capture readings and compute aggregations', () => {
+test('WaterMeter and FlowSensor capture cumulative meter readings and compute daily/weekly aggregations', () => {
   const sensor = new FlowSensor('FS-TEST', 'Main Pipe', 25, 2500);
   const meter = new WaterMeter('WM-0001', 1, sensor);
 
-  meter.recordUsage({ id: 1, date: '2026-11-10', volumeLiters: 300, nightFlowLph: 2, source: 'manual' });
-  meter.recordUsage({ id: 2, date: '2026-11-11', volumeLiters: 320, nightFlowLph: 3, source: 'manual' });
-  meter.recordUsage({ id: 3, date: '2026-11-14', volumeLiters: 360, nightFlowLph: 2.5, source: 'manual' }); // Saturday
+  // Scenario 7: Multiple cumulative meter readings (auto subtraction + multi-day interval)
+  const r1 = meter.recordUsage({
+    id: 1,
+    date: '2026-11-10',
+    readingMode: 'cumulative',
+    meterReadingLiters: 10310,
+    previousMeterReadingLiters: 10000,
+    nightFlowLph: 2.0,
+    source: 'manual',
+  });
+  const r2 = meter.recordUsage({
+    id: 2,
+    date: '2026-11-11',
+    readingMode: 'cumulative',
+    meterReadingLiters: 10640,
+    nightFlowLph: 3.0,
+    source: 'manual',
+  });
+  const r3 = meter.recordUsage({
+    id: 3,
+    date: '2026-11-14',
+    readingMode: 'cumulative',
+    meterReadingLiters: 11540,
+    intervalDays: 3,
+    nightFlowLph: 2.5,
+    source: 'manual',
+  });
+
+  assert.equal(r1.volumeLiters, 310);
+  assert.equal(r2.previousMeterReadingLiters, 10310);
+  assert.equal(r2.volumeLiters, 330);
+  assert.equal(r3.previousMeterReadingLiters, 10640);
+  assert.equal(r3.volumeLiters, 900);
+  assert.equal(r3.getDailyVolumeLiters(), 300);
 
   const metrics = meter.getSummaryMetrics();
   assert.equal(metrics.totalReadings, 3);
-  assert.equal(metrics.todayLiters, 360);
-  assert.equal(metrics.totalVolumeLiters, 980);
-  assert.equal(metrics.weekdayAverageLiters, 310);
-  assert.equal(metrics.weekendAverageLiters, 360);
+  assert.equal(metrics.todayLiters, 300);
+  assert.equal(metrics.totalVolumeLiters, 1540);
+  assert.equal(metrics.latestWeeklyTotalLiters, 1540);
+  assert.equal(metrics.latestMeterReadingLiters, 11540);
+  assert.equal(metrics.latestMeterReadingDate, '2026-11-14');
   assert.equal(meter.getMonthlyAggregation().length, 1);
   assert.equal(meter.getWeeklyAggregation().length, 1);
 });
@@ -57,7 +139,7 @@ test('UsagePredictor switches strategies via Strategy Pattern', () => {
         userId: 1,
         meterId: 'WM-0001',
         date: r.date,
-        volumeLiters: r.volumeLiters,
+        volumeLiters: r.volumeLiters ?? 0,
         nightFlowLph: r.nightFlowLph,
         source: 'demo',
         notes: r.notes ?? '',
@@ -87,7 +169,7 @@ test('LeakDetector notifies Observer and categorizes Possible Leak risk levels',
         userId: 1,
         meterId: 'WM-0001',
         date: r.date,
-        volumeLiters: r.volumeLiters,
+        volumeLiters: r.volumeLiters ?? 0,
         nightFlowLph: r.nightFlowLph,
         source: 'demo',
         notes: r.notes ?? '',
@@ -115,6 +197,106 @@ test('LeakDetector notifies Observer and categorizes Possible Leak risk levels',
   assert.notEqual(analysis.overallRiskLevel, 'Normal');
 });
 
+test('LeakDetector Scenarios 1-4: normal, daytime spike context prompt, overnight flow, and washing-machine non-suppression', () => {
+  const detector = new LeakDetector();
+  const baseHistory = buildBaselineHistory(14, 310);
+
+  // Scenario 1: Normal water consumption -> 0 alerts, 0 pending prompts
+  const normalReadings = [...baseHistory, makeReading(15, '2026-11-15', 318, 2.4)];
+  const normalAnalysis = detector.analyzeReadings(1, normalReadings, new Map(), { householdSize: 3 });
+  assert.equal(normalAnalysis.generatedAlerts.length, 0);
+  assert.equal(normalAnalysis.pendingContextReadings.length, 0);
+  assert.equal(normalAnalysis.overallRiskLevel, 'Normal');
+
+  // Scenario 2: Single isolated moderate daytime spike without context -> prompts user instead of false alert
+  const daySpikeReadings = [...baseHistory, makeReading(15, '2026-11-15', 435, 2.6)];
+  const daySpikeAnalysis = detector.analyzeReadings(1, daySpikeReadings, new Map(), { householdSize: 3 });
+  assert.equal(daySpikeAnalysis.generatedAlerts.length, 0);
+  assert.equal(daySpikeAnalysis.pendingContextReadings.length, 1);
+  assert.equal(
+    daySpikeAnalysis.pendingContextReadings[0].promptMessage,
+    'Unusual water usage detected. Was there any additional activity today?'
+  );
+
+  // Scenario 2b: User answers "No additional activity" ('none') -> confirmed Possible Leak alert with expected range
+  const noActivityReadings = [
+    ...baseHistory,
+    makeReading(15, '2026-11-15', 435, 2.6, { activityContext: 'none' }),
+  ];
+  const noActivityAnalysis = detector.analyzeReadings(1, noActivityReadings, new Map(), { householdSize: 3 });
+  assert.equal(noActivityAnalysis.generatedAlerts.length, 1);
+  assert.equal(noActivityAnalysis.pendingContextReadings.length, 0);
+  assert.ok(noActivityAnalysis.generatedAlerts[0].expectedMaxLiters > noActivityAnalysis.generatedAlerts[0].expectedMinLiters);
+  assert.ok(noActivityAnalysis.generatedAlerts[0].differenceLiters > 0);
+
+  // Scenario 3: Unusual overnight consumption -> immediate alert with Continuous Nighttime Flow
+  const nightReadings = [...baseHistory, makeReading(15, '2026-11-15', 395, 16.4)];
+  const nightAnalysis = detector.analyzeReadings(1, nightReadings, new Map(), { householdSize: 3 });
+  assert.equal(nightAnalysis.generatedAlerts.length, 1);
+  assert.ok(nightAnalysis.generatedAlerts[0].ruleTriggered.includes('Continuous Nighttime Flow'));
+  assert.ok(nightAnalysis.generatedAlerts[0].abnormalPattern.includes('Continuous overnight flow'));
+
+  // Scenario 4a: High daytime consumption explained by washing_machine (+90 L allowance, normal night flow) -> no false alert
+  const laundryExplained = [
+    ...baseHistory,
+    makeReading(15, '2026-11-15', 420, 2.5, { activityContext: 'washing_machine' }),
+  ];
+  const laundryOk = detector.analyzeReadings(1, laundryExplained, new Map(), { householdSize: 3 });
+  assert.equal(laundryOk.generatedAlerts.length, 0);
+  assert.equal(laundryOk.pendingContextReadings.length, 0);
+
+  // Scenario 4b: Washing machine reported BUT high overnight flow persists -> must NOT suppress leak warning
+  const laundryPlusNight = [
+    ...baseHistory,
+    makeReading(15, '2026-11-15', 430, 15.8, { activityContext: 'washing_machine' }),
+  ];
+  const laundryNightLeak = detector.analyzeReadings(1, laundryPlusNight, new Map(), { householdSize: 3 });
+  assert.equal(laundryNightLeak.generatedAlerts.length, 1);
+
+  // Scenario 4c: Washing machine reported BUT consumption still far exceeds activity-adjusted threshold -> alert triggers
+  const laundryHugeSpike = [
+    ...baseHistory,
+    makeReading(15, '2026-11-15', 660, 2.8, { activityContext: 'washing_machine' }),
+  ];
+  const laundryHugeLeak = detector.analyzeReadings(1, laundryHugeSpike, new Map(), { householdSize: 3 });
+  assert.equal(laundryHugeLeak.generatedAlerts.length, 1);
+});
+
+test('LeakDetector Scenario 5: Non-linear reduced household occupancy adjustment avoids naive proportionality', () => {
+  const factor1of4 = computeOccupancyFactor(1, 4);
+  // Shared domestic floor keeps 1/4 household around ~0.513, never 0.25
+  assert.ok(factor1of4 > 0.45 && factor1of4 < 0.65);
+
+  const detector = new LeakDetector();
+  const base4Person = buildBaselineHistory(14, 400);
+
+  // 1 person home out of 4: 210 L is within shared household floor -> should NOT cause false alert
+  const reasonableReduced = [
+    ...base4Person,
+    makeReading(15, '2026-11-15', 210, 2.0, { peopleAtHome: 1 }),
+  ];
+  const okReduced = detector.analyzeReadings(1, reasonableReduced, new Map(), { householdSize: 4 });
+  assert.equal(okReduced.generatedAlerts.length, 0);
+  assert.equal(okReduced.pendingContextReadings.length, 0);
+
+  // 1 person home out of 4, moderate elevation (295 L vs ~205 L expected, +44%) -> queued for optional context
+  const moderateReduced = [
+    ...base4Person,
+    makeReading(15, '2026-11-15', 295, 2.4, { peopleAtHome: 1 }),
+  ];
+  const pendingReduced = detector.analyzeReadings(1, moderateReduced, new Map(), { householdSize: 4 });
+  assert.equal(pendingReduced.pendingContextReadings.length, 1);
+
+  // 1 person home out of 4, yet usage hit 390 L (nearly full 4-person baseline) -> immediate alert
+  const excessReduced = [
+    ...base4Person,
+    makeReading(15, '2026-11-15', 390, 2.4, { peopleAtHome: 1 }),
+  ];
+  const flaggedReduced = detector.analyzeReadings(1, excessReduced, new Map(), { householdSize: 4 });
+  assert.equal(flaggedReduced.generatedAlerts.length, 1);
+  assert.ok(flaggedReduced.generatedAlerts[0].abnormalPattern.includes('reduced occupancy'));
+});
+
 test('ConservationManager evaluates goal progress and before/after savings', () => {
   const raw = generateDeterministicDemoDataset('2026-11-18');
   const readings = raw.map(
@@ -124,7 +306,7 @@ test('ConservationManager evaluates goal progress and before/after savings', () 
         userId: 1,
         meterId: 'WM-0001',
         date: r.date,
-        volumeLiters: r.volumeLiters,
+        volumeLiters: r.volumeLiters ?? 0,
         nightFlowLph: r.nightFlowLph,
         source: 'demo',
         notes: r.notes ?? '',

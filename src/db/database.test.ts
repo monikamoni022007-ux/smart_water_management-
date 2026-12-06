@@ -3,10 +3,19 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { WaterDatabase } from './database';
+import { getTodayISO, WaterDatabase } from './database';
+
+function addDays(isoDate: string, days: number): string {
+  const d = new Date(`${isoDate}T12:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + days);
+  return d.toISOString().slice(0, 10);
+}
 
 test('WaterDatabase enforces per-user isolation and persists CRUD + alert statuses', () => {
   const tmpFile = path.join(os.tmpdir(), `aqualedger-test-${Date.now()}.db`);
+  const today = getTodayISO();
+  const nextDay = addDays(today, 1);
+  const dayAfter = addDays(today, 2);
   try {
     const db = new WaterDatabase(tmpFile);
     const users = db.listUsers();
@@ -22,7 +31,7 @@ test('WaterDatabase enforces per-user isolation and persists CRUD + alert status
 
     // Priya creates a reading; Alex's readings count must remain 92
     const created = db.addReading(priya.id, {
-      date: '2026-11-19',
+      date: nextDay,
       volumeLiters: 495,
       nightFlowLph: 19.5,
       notes: 'Manual anomaly check',
@@ -49,7 +58,7 @@ test('WaterDatabase enforces per-user isolation and persists CRUD + alert status
 
     // Add persistent manual reading, update goal & strategy, and reopen WaterDatabase to verify persistence across restarts
     const saved = db.addReading(priya.id, {
-      date: '2026-11-20',
+      date: dayAfter,
       volumeLiters: 510,
       nightFlowLph: 16.5,
       notes: 'Persisted check',
@@ -78,7 +87,78 @@ test('WaterDatabase enforces per-user isolation and persists CRUD + alert status
     assert.equal(wsAfterRestart.settings.forecastHorizonDays, 7);
     assert.equal(wsAfterRestart.settings.spikePercentThreshold, 35);
     assert.equal(wsAfterRestart.conservation.goal.dailyTargetLiters, 205);
-    assert.ok(wsAfterRestart.alerts.some((a) => a.date === '2026-11-20'));
+    assert.ok(wsAfterRestart.alerts.some((a) => a.date === dayAfter));
+  } finally {
+    if (fs.existsSync(tmpFile)) {
+      fs.unlinkSync(tmpFile);
+    }
+  }
+});
+
+test('WaterDatabase resolves cumulative meter sequences and contextual follow-up updates', () => {
+  const tmpFile = path.join(os.tmpdir(), `aqualedger-cum-${Date.now()}.db`);
+  const today = getTodayISO();
+  const d1 = addDays(today, 1);
+  const d2 = addDays(today, 2);
+  const d3 = addDays(today, 3);
+  try {
+    const db = new WaterDatabase(tmpFile);
+    const priya = db.listUsers()[1]; // 14-day apartment baseline ~210 L/day
+
+    // Add cumulative meter reading 1: 10000 -> 10215 (+215 L)
+    const m1 = db.addReading(priya.id, {
+      date: d1,
+      readingMode: 'cumulative',
+      meterReadingLiters: 10215,
+      previousMeterReadingLiters: 10000,
+      nightFlowLph: 2.0,
+      source: 'manual',
+    });
+    assert.equal(m1.volumeLiters, 215);
+    assert.equal(m1.meterReadingLiters, 10215);
+
+    // Add cumulative meter reading 2 without previousMeterReadingLiters -> auto-subtracts 10215 (10425 - 10215 = 210)
+    const m2 = db.addReading(priya.id, {
+      date: d2,
+      readingMode: 'cumulative',
+      meterReadingLiters: 10425,
+      nightFlowLph: 2.1,
+      source: 'manual',
+    });
+    assert.equal(m2.previousMeterReadingLiters, 10215);
+    assert.equal(m2.volumeLiters, 210);
+
+    // Add an isolated daytime spike via cumulative meter (10425 -> 10725 = +300 L, normal night flow)
+    const spike = db.addReading(priya.id, {
+      date: d3,
+      readingMode: 'cumulative',
+      meterReadingLiters: 10725,
+      nightFlowLph: 2.2,
+      source: 'manual',
+    });
+    assert.equal(spike.volumeLiters, 300);
+
+    // Should be queued in pendingContextReadings, NOT an immediate false leak alert
+    const pendingBefore = db.getPendingContextForReading(priya.id, spike.id);
+    assert.ok(pendingBefore);
+    const wsPending = db.getWorkspacePayload(priya.id);
+    assert.ok(!wsPending.alerts.some((a) => a.date === d3));
+
+    // User reports washing_machine -> explains spike, no false alert
+    db.updateReadingContext(priya.id, spike.id, { activityContext: 'washing_machine' });
+    assert.equal(db.getPendingContextForReading(priya.id, spike.id), null);
+    assert.ok(!db.getWorkspacePayload(priya.id).alerts.some((a) => a.date === d3));
+
+    // User changes context to 'none' (no extra activity) -> Possible Leak alert appears with explainability fields
+    db.updateReadingContext(priya.id, spike.id, { activityContext: 'none' });
+    const wsConfirmed = db.getWorkspacePayload(priya.id);
+    const alert = wsConfirmed.alerts.find((a) => a.date === d3);
+    if (!alert) {
+      assert.fail('Expected confirmed alert for isolated spike with no extra activity');
+    }
+    assert.ok((alert.expectedMaxLiters ?? 0) > (alert.expectedMinLiters ?? 0));
+    assert.ok((alert.differenceLiters ?? 0) > 0);
+    assert.equal(wsConfirmed.summary.latestMeterReadingLiters, 10725);
   } finally {
     if (fs.existsSync(tmpFile)) {
       fs.unlinkSync(tmpFile);

@@ -134,12 +134,38 @@ def readings():
     body = request.get_json(silent=True) or {}
     try:
         date_str = str(body.get("date", "")).strip()
-        volume = float(body.get("volume_liters") if body.get("volume_liters") is not None else body.get("volumeLiters"))
+        mode = "cumulative" if (body.get("reading_mode") or body.get("readingMode")) == "cumulative" else "daily"
+        vol_raw = body.get("volume_liters") if body.get("volume_liters") is not None else body.get("volumeLiters")
+        volume = float(vol_raw) if vol_raw is not None else None
+        meter_raw = body.get("meter_reading_liters") if body.get("meter_reading_liters") is not None else body.get("meterReadingLiters")
+        meter_reading = float(meter_raw) if meter_raw not in (None, "") else None
+        prev_raw = body.get("previous_meter_reading_liters") if body.get("previous_meter_reading_liters") is not None else body.get("previousMeterReadingLiters")
+        prev_meter = float(prev_raw) if prev_raw not in (None, "") else None
+        interval_raw = body.get("interval_days") if body.get("interval_days") is not None else body.get("intervalDays")
+        interval_days = int(interval_raw) if interval_raw not in (None, "") else None
         night_raw = body.get("night_flow_lph") if body.get("night_flow_lph") is not None else body.get("nightFlowLph", 2.0)
         night_flow = float(night_raw)
         notes = str(body.get("notes", ""))
-        created = db.add_reading(uid, date_str, volume, night_flow, notes, "manual")  # type: ignore[arg-type]
-        return jsonify({"reading": created.to_dict()}), 201
+        activity_context = str(body.get("activity_context") or body.get("activityContext") or "")
+        people_raw = body.get("people_at_home") if body.get("people_at_home") is not None else body.get("peopleAtHome")
+        people_at_home = int(people_raw) if people_raw not in (None, "") else None
+
+        created = db.add_reading(
+            uid,  # type: ignore[arg-type]
+            date_str,
+            volume,
+            night_flow,
+            notes,
+            "manual",
+            mode,
+            meter_reading,
+            prev_meter,
+            interval_days,
+            activity_context,
+            people_at_home,
+        )
+        pending = db.get_pending_context_for_reading(uid, created.id)  # type: ignore[arg-type]
+        return jsonify({"reading": created.to_dict(), "pending_context": pending}), 201
     except Exception as exc:
         return jsonify({"error": str(exc)}), 400
 
@@ -162,15 +188,61 @@ def reading_item(reading_id: int):
     body = request.get_json(silent=True) or {}
     try:
         date_str = str(body.get("date", "")).strip()
-        volume = float(body.get("volume_liters") if body.get("volume_liters") is not None else body.get("volumeLiters"))
+        mode = "cumulative" if (body.get("reading_mode") or body.get("readingMode")) == "cumulative" else "daily"
+        vol_raw = body.get("volume_liters") if body.get("volume_liters") is not None else body.get("volumeLiters")
+        volume = float(vol_raw) if vol_raw is not None else None
+        meter_raw = body.get("meter_reading_liters") if body.get("meter_reading_liters") is not None else body.get("meterReadingLiters")
+        meter_reading = float(meter_raw) if meter_raw not in (None, "") else None
+        prev_raw = body.get("previous_meter_reading_liters") if body.get("previous_meter_reading_liters") is not None else body.get("previousMeterReadingLiters")
+        prev_meter = float(prev_raw) if prev_raw not in (None, "") else None
+        interval_raw = body.get("interval_days") if body.get("interval_days") is not None else body.get("intervalDays")
+        interval_days = int(interval_raw) if interval_raw not in (None, "") else None
         night_raw = body.get("night_flow_lph") if body.get("night_flow_lph") is not None else body.get("nightFlowLph", 0.0)
         night_flow = float(night_raw)
         notes = str(body.get("notes", ""))
-        updated = db.update_reading(uid, reading_id, date_str, volume, night_flow, notes)  # type: ignore[arg-type]
+        activity_context = body.get("activity_context") if "activity_context" in body else body.get("activityContext")
+        people_raw = body.get("people_at_home") if "people_at_home" in body else body.get("peopleAtHome")
+        people_at_home = int(people_raw) if people_raw not in (None, "") else None
+
+        updated = db.update_reading(
+            uid,  # type: ignore[arg-type]
+            reading_id,
+            date_str,
+            volume,
+            night_flow,
+            notes,
+            mode,
+            meter_reading,
+            prev_meter,
+            interval_days,
+            activity_context,
+            people_at_home,
+        )
         if not updated:
             return jsonify({"error": "Reading not found."}), 404
         items = [r.to_dict() for r in db.get_readings(uid) if r.id == reading_id]  # type: ignore[arg-type]
-        return jsonify({"reading": items[0] if items else None})
+        pending = db.get_pending_context_for_reading(uid, reading_id)  # type: ignore[arg-type]
+        return jsonify({"reading": items[0] if items else None, "pending_context": pending})
+    except Exception as exc:
+        return jsonify({"error": str(exc)}), 400
+
+
+@api_bp.route("/readings/<int:reading_id>/context", methods=["PATCH"])
+def reading_context(reading_id: int):
+    uid, err = _require_user_id()
+    if err:
+        return err
+    if reading_id <= 0:
+        return jsonify({"error": "Invalid reading ID."}), 400
+    body = request.get_json(silent=True) or {}
+    try:
+        ctx = str(body.get("activity_context") if body.get("activity_context") is not None else body.get("activityContext") or "")
+        people_raw = body.get("people_at_home") if "people_at_home" in body else body.get("peopleAtHome")
+        people = int(people_raw) if people_raw not in (None, "") else None
+        updated = _get_db().update_reading_context(uid, reading_id, ctx, people)  # type: ignore[arg-type]
+        if not updated:
+            return jsonify({"error": "Reading not found."}), 404
+        return jsonify({"reading": updated.to_dict()})
     except Exception as exc:
         return jsonify({"error": str(exc)}), 400
 

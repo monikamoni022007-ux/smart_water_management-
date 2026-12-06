@@ -1,4 +1,6 @@
 export type DataSource = 'demo' | 'manual';
+export type ReadingMode = 'daily' | 'cumulative';
+export type ActivityContext = '' | 'washing_machine' | 'cleaning' | 'gardening' | 'other' | 'none';
 export type ForecastMethodKey = 'linear_regression' | 'moving_average';
 export type AlertRiskLevel = 'Normal' | 'Low Risk' | 'Medium Risk' | 'High Risk';
 export type AlertStatus = 'Active' | 'Acknowledged' | 'Resolved';
@@ -21,6 +23,12 @@ export interface ReadingItem {
   nightFlowLph: number;
   source: DataSource;
   notes: string;
+  readingMode: ReadingMode;
+  meterReadingLiters: number | null;
+  previousMeterReadingLiters: number | null;
+  intervalDays: number;
+  activityContext: ActivityContext;
+  peopleAtHome: number | null;
   createdAt: string;
 }
 
@@ -32,11 +40,30 @@ export interface AlertItem {
   ruleTriggered: string;
   reason: string;
   expectedLiters: number;
+  expectedMinLiters: number;
+  expectedMaxLiters: number;
+  differenceLiters: number;
   actualLiters: number;
   nightFlowLph: number;
+  abnormalPattern: string;
+  activityContext: ActivityContext;
   recommendedAction: string;
   status: AlertStatus;
   createdAt: string;
+}
+
+export interface PendingContextReading {
+  readingId: number;
+  date: string;
+  actualLiters: number;
+  expectedLiters: number;
+  expectedMinLiters: number;
+  expectedMaxLiters: number;
+  differenceLiters: number;
+  deviationPercent: number;
+  nightFlowLph: number;
+  peopleAtHome: number | null;
+  promptMessage: string;
 }
 
 export interface AggregatedPeriod {
@@ -131,6 +158,9 @@ export interface UsageSummaryMetrics {
   totalReadings: number;
   latestDate: string | null;
   todayLiters: number;
+  latestWeeklyTotalLiters: number;
+  latestMeterReadingLiters: number | null;
+  latestMeterReadingDate: string | null;
   averageDailyLiters: number;
   sevenDayAverageLiters: number;
   thirtyDayAverageLiters: number;
@@ -159,6 +189,7 @@ export interface WorkspacePayload {
     overallRiskLevel: AlertRiskLevel;
     activeAlertsCount: number;
     lastAnalyzedDate: string | null;
+    pendingContextReadings: PendingContextReading[];
   };
   alerts: AlertItem[];
   conservation: ConservationProgress;

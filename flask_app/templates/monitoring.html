@@ -3,15 +3,52 @@
 {% block content %}
 <div id="mon-status" style="display:none"></div>
 
+{% if ws.leak_analysis.pending_context_readings | length > 0 %}
+{% set ctx_item = ws.leak_analysis.pending_context_readings[0] %}
+<div class="card" id="mon-context-prompt" data-reading-id="{{ ctx_item.reading_id }}" style="border-color:#fde68a;background:#fffbeb">
+  <div style="font-size:14px;font-weight:600;color:#0f172a">{{ ctx_item.prompt_message }}</div>
+  <p style="font-size:12px;color:#475569;margin:4px 0 10px 0">
+    On <strong class="mono">{{ ctx_item.date }}</strong>, usage reached <strong class="mono">{{ ctx_item.actual_liters }} L</strong>
+    (usual range <span class="mono">{{ ctx_item.expected_min_liters | round | int }}–{{ ctx_item.expected_max_liters | round | int }} L</span>, +{{ ctx_item.deviation_percent }}%).
+  </p>
+  <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">
+    <button type="button" class="btn ctx-choice-btn" data-id="{{ ctx_item.reading_id }}" data-ctx="washing_machine">Washing machine</button>
+    <button type="button" class="btn ctx-choice-btn" data-id="{{ ctx_item.reading_id }}" data-ctx="cleaning">Cleaning</button>
+    <button type="button" class="btn ctx-choice-btn" data-id="{{ ctx_item.reading_id }}" data-ctx="gardening">Gardening</button>
+    <button type="button" class="btn ctx-choice-btn" data-id="{{ ctx_item.reading_id }}" data-ctx="other">Other activity</button>
+    <button type="button" class="btn ctx-choice-btn" data-id="{{ ctx_item.reading_id }}" data-ctx="none" style="border-color:#fca5a5;color:#b91c1c">No additional activity</button>
+  </div>
+</div>
+{% endif %}
+
 <div class="card">
-  <h2 id="mon-form-title" style="font-size:16px;margin-bottom:12px">Add Daily Water Reading</h2>
+  <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:12px">
+    <h2 id="mon-form-title" style="font-size:16px">Add Water Reading</h2>
+    <div style="display:inline-flex;gap:4px;padding:3px;background:#f1f5f9;border-radius:6px">
+      <button type="button" class="btn mon-mode-btn" data-mode="cumulative" style="padding:4px 10px;background:#fff;font-weight:600">Meter Reading</button>
+      <button type="button" class="btn mon-mode-btn" data-mode="daily" style="padding:4px 10px;border-color:transparent;background:transparent">Daily Total</button>
+    </div>
+  </div>
   <form id="monitoring-reading-form" novalidate style="display:grid;gap:12px">
+    <input type="hidden" id="mon-mode" value="cumulative" />
     <div class="grid-4">
       <div><label class="kpi-label" for="mon-date">Date</label><input id="mon-date" type="date" name="date" required /></div>
-      <div><label class="kpi-label" for="mon-volume">Water Used (Liters)</label><input id="mon-volume" type="number" step="0.1" min="1" max="50000" name="volume_liters" placeholder="e.g. 315" required /></div>
+      <div id="mon-cum-curr-wrap">
+        <label class="kpi-label" for="mon-meter-curr">Current Meter Reading (L)</label>
+        <input id="mon-meter-curr" type="number" step="0.1" min="1" placeholder="e.g. 12850" />
+      </div>
+      <div id="mon-cum-prev-wrap">
+        <label class="kpi-label" for="mon-meter-prev">Previous Meter Reading (L)</label>
+        <input id="mon-meter-prev" type="number" step="0.1" min="0" value="{{ ws.summary.latest_meter_reading_liters if ws.summary.latest_meter_reading_liters is not none else '' }}" placeholder="First baseline reading" />
+      </div>
+      <div id="mon-daily-vol-wrap" style="display:none">
+        <label class="kpi-label" for="mon-volume">Water Used (Liters)</label>
+        <input id="mon-volume" type="number" step="0.1" min="1" max="50000" name="volume_liters" placeholder="e.g. 315" />
+      </div>
       <div><label class="kpi-label" for="mon-night">Overnight Flow (L/h)</label><input id="mon-night" type="number" step="0.1" min="0" max="2000" name="night_flow_lph" value="2.5" required /></div>
-      <div><label class="kpi-label" for="mon-notes">Note (Optional)</label><input id="mon-notes" type="text" name="notes" maxlength="240" placeholder="Laundry, garden, etc." /></div>
+      <div><label class="kpi-label" for="mon-notes">Note (Optional)</label><input id="mon-notes" type="text" name="notes" maxlength="240" placeholder="Optional note" /></div>
     </div>
+    <div id="mon-calc-preview" style="font-size:12px;color:#0f766e;font-weight:500"></div>
     <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;padding-top:8px;border-top:1px solid #f1f5f9">
       <div style="display:flex;gap:8px;align-items:center">
         <span class="kpi-label">Sample data:</span>
@@ -24,6 +61,14 @@
       </div>
     </div>
   </form>
+</div>
+
+<div class="card" style="padding:12px 16px;display:flex;gap:24px;flex-wrap:wrap;font-size:12px">
+  <div><span class="kpi-label">Latest Daily Usage:</span> <strong class="mono">{{ ws.summary.today_liters }} L</strong></div>
+  <div><span class="kpi-label">Latest Weekly Total:</span> <strong class="mono">{{ ws.summary.latest_weekly_total_liters }} L</strong></div>
+  {% if ws.summary.latest_meter_reading_liters is not none %}
+  <div><span class="kpi-label">Last Meter Index:</span> <strong class="mono">{{ ws.summary.latest_meter_reading_liters }} L</strong></div>
+  {% endif %}
 </div>
 
 <div class="card">
@@ -64,7 +109,7 @@
         <td class="mono">{{ r.date }}</td>
         <td class="text-right mono">{{ r.volume_liters }} L</td>
         <td class="text-right mono">{{ r.night_flow_lph }} L/h</td>
-        <td>{{ 'Added by you' if r.source == 'manual' else 'Sample data' }}</td>
+        <td>{{ 'Meter reading' if r.reading_mode == 'cumulative' else ('Added by you' if r.source == 'manual' else 'Sample data') }}</td>
         <td>{{ r.notes or '—' }}</td>
         <td class="text-right" style="white-space:nowrap">
           <button type="button" class="btn mon-edit-btn" data-id="{{ r.id }}" data-date="{{ r.date }}" data-vol="{{ r.volume_liters }}" data-night="{{ r.night_flow_lph }}" data-notes="{{ r.notes }}" style="padding:4px 8px">Edit</button>

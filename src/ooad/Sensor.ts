@@ -1,4 +1,21 @@
-import { DataSource, Reading } from './Reading';
+import { ActivityContext, DataSource, Reading, ReadingMode } from './Reading';
+
+export interface CaptureReadingParams {
+  id: number;
+  userId: number;
+  meterId: string;
+  date: string;
+  volumeLiters: number;
+  nightFlowLph: number;
+  source: DataSource;
+  notes?: string;
+  readingMode?: ReadingMode;
+  meterReadingLiters?: number | null;
+  previousMeterReadingLiters?: number | null;
+  intervalDays?: number;
+  activityContext?: ActivityContext;
+  peopleAtHome?: number | null;
+}
 
 export abstract class Sensor {
   public readonly sensorId: string;
@@ -13,16 +30,7 @@ export abstract class Sensor {
 
   public abstract validate(): boolean;
 
-  public abstract captureReading(params: {
-    id: number;
-    userId: number;
-    meterId: string;
-    date: string;
-    volumeLiters: number;
-    nightFlowLph: number;
-    source: DataSource;
-    notes?: string;
-  }): Reading;
+  public abstract captureReading(params: CaptureReadingParams): Reading;
 }
 
 export class FlowSensor extends Sensor {
@@ -48,16 +56,7 @@ export class FlowSensor extends Sensor {
     return Number((volumeLiters / 24).toFixed(2));
   }
 
-  public captureReading(params: {
-    id: number;
-    userId: number;
-    meterId: string;
-    date: string;
-    volumeLiters: number;
-    nightFlowLph: number;
-    source: DataSource;
-    notes?: string;
-  }): Reading {
+  public captureReading(params: CaptureReadingParams): Reading {
     if (!this.validate()) {
       throw new Error(`FlowSensor ${this.sensorId} failed configuration validation.`);
     }
@@ -66,6 +65,12 @@ export class FlowSensor extends Sensor {
       volumeLiters: params.volumeLiters,
       nightFlowLph: params.nightFlowLph,
       notes: params.notes,
+      readingMode: params.readingMode,
+      meterReadingLiters: params.meterReadingLiters,
+      previousMeterReadingLiters: params.previousMeterReadingLiters,
+      intervalDays: params.intervalDays,
+      activityContext: params.activityContext,
+      peopleAtHome: params.peopleAtHome,
     });
     if (!validation.valid) {
       throw new Error(validation.errors.join(' '));
@@ -79,6 +84,12 @@ export class FlowSensor extends Sensor {
       nightFlowLph: Number(params.nightFlowLph.toFixed(1)),
       source: params.source,
       notes: params.notes ?? '',
+      readingMode: params.readingMode,
+      meterReadingLiters: params.meterReadingLiters,
+      previousMeterReadingLiters: params.previousMeterReadingLiters,
+      intervalDays: params.intervalDays,
+      activityContext: params.activityContext,
+      peopleAtHome: params.peopleAtHome,
     });
   }
 }

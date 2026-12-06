@@ -74,7 +74,7 @@ export function AccountModal({
       aria-modal="true"
       aria-labelledby="account-modal-title"
     >
-      <div className="surface-card w-full max-w-lg p-6 shadow-xl">
+      <div className="panel-bordered w-full max-w-lg p-6 shadow-lg">
         <div className="flex items-center justify-between pb-4 border-b border-slate-200">
           <div>
             <h2 id="account-modal-title" className="font-display text-lg font-semibold text-[#0F172A]">

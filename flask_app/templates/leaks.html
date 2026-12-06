@@ -3,35 +3,108 @@
 {% block content %}
 <div id="leaks-status" style="display:none"></div>
 
-<div class="card" style="padding:0;overflow:hidden">
-  <div style="padding:16px 20px;border-bottom:1px solid #e2e8f0">
-    <h2 style="font-size:16px">Possible Leak Alerts ({{ ws.leak_analysis.active_alerts_count }} active)</h2>
+{% set needs_check = ws.alerts | selectattr('status', 'equalto', 'Active') | list | length %}
+{% set checked_cnt = ws.alerts | selectattr('status', 'equalto', 'Acknowledged') | list | length %}
+{% set resolved_cnt = ws.alerts | selectattr('status', 'equalto', 'Resolved') | list | length %}
+{% set total_open = needs_check + checked_cnt %}
+
+<section class="grid-4">
+  <div class="card" style="padding:16px">
+    <div class="kpi-label">Total Active Alerts</div>
+    <div class="kpi-value mono">{{ total_open }}</div>
+    <div style="font-size:12px;color:#64748b;margin-top:4px">Open notices not yet fixed</div>
   </div>
-  {% if ws.alerts | length == 0 %}
-    <div style="padding:24px;text-align:center;color:#64748b;font-size:13px">No unusual water patterns detected right now.</div>
-  {% else %}
-  {% for a in ws.alerts %}
-    <div style="padding:16px 20px;border-bottom:1px solid #f1f5f9;display:flex;justify-content:space-between;gap:16px;align-items:start">
-      <div>
-        <div style="font-size:13px;font-weight:600">{{ a.risk_level }} · <span class="mono">{{ a.date }}</span> · {{ 'Needs check' if a.status == 'Active' else ('Checked' if a.status == 'Acknowledged' else 'Resolved') }}</div>
-        <div style="font-size:12px;color:#475569;margin-top:4px">Used <span class="mono">{{ a.actual_liters }} L</span> (usual ~<span class="mono">{{ a.expected_liters }} L</span>) · Overnight flow <span class="mono">{{ a.night_flow_lph }} L/h</span></div>
-        <div style="font-size:12px;color:#475569;margin-top:6px"><strong>What to do:</strong> {{ a.recommended_action }}</div>
-      </div>
-      <div style="display:flex;gap:8px;flex-shrink:0">
-        {% if a.status == 'Active' %}
-          <button type="button" class="btn leak-alert-action" data-id="{{ a.id }}" data-status="Acknowledged">Mark as Checked</button>
-        {% endif %}
-        {% if a.status != 'Resolved' %}
-          <button type="button" class="btn btn-primary leak-alert-action" data-id="{{ a.id }}" data-status="Resolved">Mark Fixed</button>
-        {% endif %}
-        {% if a.status == 'Resolved' %}
-          <button type="button" class="btn leak-alert-action" data-id="{{ a.id }}" data-status="Active">Reopen</button>
-        {% endif %}
-      </div>
+  <div class="card" style="padding:16px">
+    <div class="kpi-label">Needs Check</div>
+    <div class="kpi-value mono" style="color:#dc2626">{{ needs_check }}</div>
+    <div style="font-size:12px;color:#64748b;margin-top:4px">Awaiting inspection</div>
+  </div>
+  <div class="card" style="padding:16px">
+    <div class="kpi-label">Checked</div>
+    <div class="kpi-value mono" style="color:#b45309">{{ checked_cnt }}</div>
+    <div style="font-size:12px;color:#64748b;margin-top:4px">Under observation</div>
+  </div>
+  <div class="card" style="padding:16px">
+    <div class="kpi-label">Resolved</div>
+    <div class="kpi-value mono" style="color:#15803d">{{ resolved_cnt }}</div>
+    <div style="font-size:12px;color:#64748b;margin-top:4px">Confirmed fixed</div>
+  </div>
+</section>
+
+<section class="card" style="padding:16px 20px;background:{{ '#ecfdf5' if total_open == 0 else ('#fef2f2' if ws.leak_analysis.overall_risk_level == 'High Risk' else '#fffbeb') }};border-color:{{ '#a7f3d0' if total_open == 0 else ('#fecaca' if ws.leak_analysis.overall_risk_level == 'High Risk' else '#fde68a') }}">
+  <div style="font-size:14px;font-weight:600;color:#0f172a">
+    {% if total_open > 0 %}
+      Unusual overnight or high water usage detected ({{ ws.leak_analysis.overall_risk_level }})
+    {% else %}
+      No unusual overnight or high water usage detected
+    {% endif %}
+  </div>
+  <div style="font-size:12px;color:#475569;margin-top:4px">
+    {% if total_open > 0 %}
+      {{ total_open }} open alert(s) flagged across recent readings. Inspect fixtures around your home and update each alert status below.
+    {% else %}
+      Recent daily totals and overnight water flow stayed within normal household limits.
+    {% endif %}
+  </div>
+</section>
+
+<section>
+  <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;margin-bottom:16px">
+    <div>
+      <h2 style="font-size:16px">Detected Alerts</h2>
+      <div style="font-size:12px;color:#64748b;margin-top:2px">Compare actual usage against expected levels and mark alerts after inspecting.</div>
     </div>
-  {% endfor %}
+    <div id="leaks-filter-tabs" style="display:inline-flex;gap:4px;padding:4px;background:#f1f5f9;border:1px solid #e2e8f0;border-radius:8px;flex-wrap:wrap">
+      <button type="button" class="btn leak-filter-tab" data-filter="all" style="padding:5px 10px;background:#fff;font-weight:600">All ({{ ws.alerts | length }})</button>
+      <button type="button" class="btn leak-filter-tab" data-filter="Active" style="padding:5px 10px;border-color:transparent;background:transparent">Needs Check ({{ needs_check }})</button>
+      <button type="button" class="btn leak-filter-tab" data-filter="Acknowledged" style="padding:5px 10px;border-color:transparent;background:transparent">Checked ({{ checked_cnt }})</button>
+      <button type="button" class="btn leak-filter-tab" data-filter="Resolved" style="padding:5px 10px;border-color:transparent;background:transparent">Resolved ({{ resolved_cnt }})</button>
+    </div>
+  </div>
+
+  {% if ws.alerts | length == 0 %}
+    <div class="card" style="text-align:center;color:#64748b;font-size:13px">No unusual water patterns detected right now.</div>
+  {% else %}
+    <div class="grid-2" id="leaks-card-grid">
+    {% for a in ws.alerts %}
+      <article class="card leak-alert-card" data-status="{{ a.status }}" style="display:flex;flex-direction:column;justify-content:space-between;gap:14px">
+        <div style="display:flex;flex-direction:column;gap:10px">
+          <div style="display:flex;justify-content:space-between;align-items:center;font-size:12px">
+            <span style="font-weight:600;color:{{ '#15803d' if a.status == 'Resolved' else ('#dc2626' if a.risk_level == 'High Risk' else '#b45309') }}">
+              {{ a.risk_level }} · <span class="mono" style="color:#64748b">{{ a.date }}</span>
+            </span>
+            <span style="font-weight:500;color:{{ '#15803d' if a.status == 'Resolved' else ('#b45309' if a.status == 'Acknowledged' else '#dc2626') }}">
+              {{ 'Needs check' if a.status == 'Active' else ('Checked' if a.status == 'Acknowledged' else 'Resolved') }}
+            </span>
+          </div>
+          <div>
+            <h3 style="font-size:15px">{{ a.abnormal_pattern or a.rule_triggered }}</h3>
+            <p style="font-size:12px;color:#475569;margin:4px 0 0 0">{{ a.reason }}</p>
+          </div>
+          <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:8px;background:#f8fafc;border-radius:6px;padding:10px 12px">
+            <div><div style="font-size:11px;color:#64748b">Actual Usage</div><div class="mono" style="font-size:13px;font-weight:600">{{ a.actual_liters | round | int }} L</div></div>
+            <div><div style="font-size:11px;color:#64748b">Expected (Range)</div><div class="mono" style="font-size:13px;font-weight:600">{{ a.expected_liters | round | int }} L ({{ a.expected_min_liters | round | int }}–{{ a.expected_max_liters | round | int }})</div></div>
+            <div><div style="font-size:11px;color:#64748b">Difference</div><div class="mono" style="font-size:13px;font-weight:600">{{ '+' if a.difference_liters >= 0 else '' }}{{ a.difference_liters | round | int }} L</div></div>
+            <div><div style="font-size:11px;color:#64748b">Overnight Flow</div><div class="mono" style="font-size:13px;font-weight:600">{{ a.night_flow_lph }} L/h</div></div>
+          </div>
+          <div style="font-size:12px;color:#475569"><strong>Next step:</strong> {{ a.recommended_action }}</div>
+        </div>
+        <div style="display:flex;justify-content:flex-end;gap:8px;padding-top:12px;border-top:1px solid #f1f5f9">
+          {% if a.status == 'Active' %}
+            <button type="button" class="btn leak-alert-action" data-id="{{ a.id }}" data-status="Acknowledged">Mark as Checked</button>
+          {% endif %}
+          {% if a.status != 'Resolved' %}
+            <button type="button" class="btn btn-primary leak-alert-action" data-id="{{ a.id }}" data-status="Resolved">Mark Fixed</button>
+          {% endif %}
+          {% if a.status == 'Resolved' %}
+            <button type="button" class="btn leak-alert-action" data-id="{{ a.id }}" data-status="Active">Reopen</button>
+          {% endif %}
+        </div>
+      </article>
+    {% endfor %}
+    </div>
   {% endif %}
-</div>
+</section>
 
 <details class="card">
   <summary style="font-size:13px;font-weight:600;cursor:pointer">Adjust leak detection sensitivity settings</summary>

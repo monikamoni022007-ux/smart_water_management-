@@ -99,17 +99,70 @@ document.addEventListener("DOMContentLoaded", () => {
   const monitoringForm = document.getElementById("monitoring-reading-form");
   if (monitoringForm) {
     let editingId = null;
+    const modeInput = document.getElementById("mon-mode");
     const dateInput = document.getElementById("mon-date");
     const volInput = document.getElementById("mon-volume");
+    const currMeterInput = document.getElementById("mon-meter-curr");
+    const prevMeterInput = document.getElementById("mon-meter-prev");
     const nightInput = document.getElementById("mon-night");
     const notesInput = document.getElementById("mon-notes");
     const submitBtn = document.getElementById("mon-submit-btn");
     const cancelBtn = document.getElementById("mon-cancel-btn");
     const formTitle = document.getElementById("mon-form-title");
+    const previewEl = document.getElementById("mon-calc-preview");
 
     if (dateInput && !dateInput.value) {
       dateInput.value = new Date().toISOString().slice(0, 10);
     }
+
+    function updatePreview() {
+      if (!previewEl || !modeInput) return;
+      if (modeInput.value === "cumulative" && currMeterInput && prevMeterInput) {
+        const curr = Number(currMeterInput.value);
+        const prev = Number(prevMeterInput.value);
+        if (currMeterInput.value && prevMeterInput.value && curr > prev) {
+          previewEl.textContent = `Calculated consumption: ${(curr - prev).toFixed(1)} L`;
+          return;
+        }
+      }
+      previewEl.textContent = "";
+    }
+
+    document.querySelectorAll(".mon-mode-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const mode = btn.dataset.mode || "cumulative";
+        if (modeInput) modeInput.value = mode;
+        document.querySelectorAll(".mon-mode-btn").forEach((b) => {
+          const active = b === btn;
+          b.style.background = active ? "#fff" : "transparent";
+          b.style.fontWeight = active ? "600" : "500";
+        });
+        const showCum = mode === "cumulative";
+        document.getElementById("mon-cum-curr-wrap").style.display = showCum ? "block" : "none";
+        document.getElementById("mon-cum-prev-wrap").style.display = showCum ? "block" : "none";
+        document.getElementById("mon-daily-vol-wrap").style.display = showCum ? "none" : "block";
+        updatePreview();
+      });
+    });
+
+    currMeterInput?.addEventListener("input", updatePreview);
+    prevMeterInput?.addEventListener("input", updatePreview);
+
+    document.querySelectorAll(".ctx-choice-btn").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const rid = Number(btn.dataset.id);
+        const ctx = btn.dataset.ctx || "none";
+        try {
+          await apiFetch(`/api/readings/${rid}/context`, {
+            method: "PATCH",
+            body: JSON.stringify({ activity_context: ctx }),
+          }, `ctx:${rid}`);
+          window.location.reload();
+        } catch (err) {
+          showStatusBanner("mon-status", err.message, true);
+        }
+      });
+    });
 
     async function refreshMonitoringTable() {
       const start = document.getElementById("mon-filter-start")?.value || "";
@@ -136,7 +189,7 @@ document.addEventListener("DOMContentLoaded", () => {
               <td class="mono">${escapeHtml(r.date)}</td>
               <td class="text-right mono">${r.volume_liters} L</td>
               <td class="text-right mono">${Number(r.night_flow_lph).toFixed(1)} L/h</td>
-              <td>${r.source === "manual" ? "Added by you" : "Sample data"}</td>
+              <td>${r.reading_mode === "cumulative" ? "Meter reading" : (r.source === "manual" ? "Added by you" : "Sample data")}</td>
               <td>${escapeHtml(r.notes || "—")}</td>
               <td class="text-right" style="white-space:nowrap">
                 <button type="button" class="btn mon-edit-btn" data-id="${r.id}" data-date="${escapeHtml(r.date)}" data-vol="${r.volume_liters}" data-night="${r.night_flow_lph}" data-notes="${escapeHtml(r.notes)}" style="padding:4px 8px">Edit</button>
@@ -160,8 +213,11 @@ document.addEventListener("DOMContentLoaded", () => {
       if (submitBtn.disabled) return;
       showStatusBanner("mon-status", "", false);
 
+      const mode = modeInput ? modeInput.value : "daily";
       const d = dateInput.value.trim();
-      const v = Number(volInput.value);
+      const v = volInput ? Number(volInput.value) : 0;
+      const currMeter = currMeterInput && currMeterInput.value !== "" ? Number(currMeterInput.value) : null;
+      const prevMeter = prevMeterInput && prevMeterInput.value !== "" ? Number(prevMeterInput.value) : null;
       const n = Number(nightInput.value);
       const notes = notesInput.value.trim();
 
@@ -169,7 +225,12 @@ document.addEventListener("DOMContentLoaded", () => {
         showStatusBanner("mon-status", "Date must be YYYY-MM-DD.", true);
         return;
       }
-      if (!volInput.value || Number.isNaN(v) || v <= 0 || v > 50000) {
+      if (mode === "cumulative") {
+        if (!currMeter || currMeter <= 0 || prevMeter === null || currMeter <= prevMeter) {
+          showStatusBanner("mon-status", "Latest meter reading must exceed the previous meter reading.", true);
+          return;
+        }
+      } else if (!volInput.value || Number.isNaN(v) || v <= 0 || v > 50000) {
         showStatusBanner("mon-status", "Water volume must be between 1 and 50,000 liters.", true);
         return;
       }
@@ -178,36 +239,34 @@ document.addEventListener("DOMContentLoaded", () => {
         return;
       }
 
+      const bodyPayload = mode === "cumulative"
+        ? { date: d, reading_mode: "cumulative", meter_reading_liters: currMeter, previous_meter_reading_liters: prevMeter, night_flow_lph: n, notes }
+        : { date: d, reading_mode: "daily", volume_liters: v, night_flow_lph: n, notes };
+
       submitBtn.disabled = true;
-      const origLabel = submitBtn.textContent;
       submitBtn.textContent = "Saving...";
       try {
         if (editingId !== null) {
-          await apiFetch(
-            `/api/readings/${editingId}`,
-            {
-              method: "PUT",
-              body: JSON.stringify({ date: d, volume_liters: v, night_flow_lph: n, notes }),
-            },
-            `put:${editingId}`
-          );
+          await apiFetch(`/api/readings/${editingId}`, { method: "PUT", body: JSON.stringify(bodyPayload) }, `put:${editingId}`);
           showStatusBanner("mon-status", `Updated reading for ${d}.`, false);
           editingId = null;
-          if (formTitle) formTitle.textContent = "Add Daily Water Reading";
+          if (formTitle) formTitle.textContent = "Add Water Reading";
           if (cancelBtn) cancelBtn.style.display = "none";
         } else {
-          await apiFetch(
-            "/api/readings",
-            {
-              method: "POST",
-              body: JSON.stringify({ date: d, volume_liters: v, night_flow_lph: n, notes }),
-            },
-            `post:${d}:${v}`
-          );
-          showStatusBanner("mon-status", `Saved reading (${v} L) for ${d}.`, false);
+          const resp = await apiFetch("/api/readings", { method: "POST", body: JSON.stringify(bodyPayload) }, `post:${d}:${mode}`);
+          if (resp.pending_context) {
+            window.location.reload();
+            return;
+          }
+          showStatusBanner("mon-status", `Saved reading (${resp.reading.volume_liters} L) for ${d}.`, false);
+          if (prevMeterInput && resp.reading.meter_reading_liters != null) {
+            prevMeterInput.value = resp.reading.meter_reading_liters;
+          }
         }
-        volInput.value = "";
+        if (volInput) volInput.value = "";
+        if (currMeterInput) currMeterInput.value = "";
         notesInput.value = "";
+        updatePreview();
         await refreshMonitoringTable();
       } catch (err) {
         showStatusBanner("mon-status", err.message, true);
@@ -219,10 +278,10 @@ document.addEventListener("DOMContentLoaded", () => {
 
     cancelBtn?.addEventListener("click", () => {
       editingId = null;
-      if (formTitle) formTitle.textContent = "Add Daily Water Reading";
+      if (formTitle) formTitle.textContent = "Add Water Reading";
       cancelBtn.style.display = "none";
       submitBtn.textContent = "Save Reading";
-      volInput.value = "";
+      if (volInput) volInput.value = "";
       notesInput.value = "";
     });
 
@@ -364,6 +423,21 @@ document.addEventListener("DOMContentLoaded", () => {
       }
     });
   }
+
+  document.querySelectorAll(".leak-filter-tab").forEach((tab) => {
+    tab.addEventListener("click", () => {
+      const target = tab.dataset.filter || "all";
+      document.querySelectorAll(".leak-filter-tab").forEach((t) => {
+        const isCurrent = t === tab;
+        t.style.background = isCurrent ? "#fff" : "transparent";
+        t.style.borderColor = isCurrent ? "#e2e8f0" : "transparent";
+        t.style.fontWeight = isCurrent ? "600" : "500";
+      });
+      document.querySelectorAll(".leak-alert-card").forEach((card) => {
+        card.style.display = target === "all" || card.dataset.status === target ? "flex" : "none";
+      });
+    });
+  });
 
   document.querySelectorAll(".leak-alert-action").forEach((btn) => {
     btn.addEventListener("click", async () => {

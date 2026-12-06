@@ -209,14 +209,37 @@ async function startServer() {
     if (!userId) return;
 
     try {
+      const body = req.body ?? {};
+      const readingMode = body.readingMode === 'cumulative' ? 'cumulative' : 'daily';
       const created = db.addReading(userId, {
-        date: String(req.body?.date ?? ''),
-        volumeLiters: Number(req.body?.volumeLiters),
-        nightFlowLph: Number(req.body?.nightFlowLph ?? 2.0),
-        notes: String(req.body?.notes ?? ''),
+        date: String(body.date ?? ''),
+        volumeLiters: body.volumeLiters !== undefined ? Number(body.volumeLiters) : undefined,
+        nightFlowLph: Number(body.nightFlowLph ?? 2.0),
+        notes: String(body.notes ?? ''),
         source: 'manual',
+        readingMode,
+        meterReadingLiters:
+          body.meterReadingLiters !== undefined && body.meterReadingLiters !== null && body.meterReadingLiters !== ''
+            ? Number(body.meterReadingLiters)
+            : null,
+        previousMeterReadingLiters:
+          body.previousMeterReadingLiters !== undefined &&
+          body.previousMeterReadingLiters !== null &&
+          body.previousMeterReadingLiters !== ''
+            ? Number(body.previousMeterReadingLiters)
+            : null,
+        intervalDays:
+          body.intervalDays !== undefined && body.intervalDays !== null
+            ? Number(body.intervalDays)
+            : undefined,
+        activityContext: typeof body.activityContext === 'string' ? body.activityContext : '',
+        peopleAtHome:
+          body.peopleAtHome !== undefined && body.peopleAtHome !== null && body.peopleAtHome !== ''
+            ? Number(body.peopleAtHome)
+            : null,
       });
-      res.status(201).json({ reading: created.toJSON() });
+      const pendingContext = db.getPendingContextForReading(userId, created.id);
+      res.status(201).json({ reading: created.toJSON(), pendingContext });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid reading input.' });
     }
@@ -233,16 +256,75 @@ async function startServer() {
     }
 
     try {
+      const body = req.body ?? {};
+      const readingMode = body.readingMode === 'cumulative' ? 'cumulative' : 'daily';
       const updated = db.updateReading(userId, id, {
-        date: String(req.body?.date ?? ''),
-        volumeLiters: Number(req.body?.volumeLiters),
-        nightFlowLph: Number(req.body?.nightFlowLph ?? 0),
-        notes: String(req.body?.notes ?? ''),
-        source: req.body?.source,
+        date: String(body.date ?? ''),
+        volumeLiters: body.volumeLiters !== undefined ? Number(body.volumeLiters) : undefined,
+        nightFlowLph: Number(body.nightFlowLph ?? 0),
+        notes: String(body.notes ?? ''),
+        source: body.source,
+        readingMode,
+        meterReadingLiters:
+          body.meterReadingLiters !== undefined && body.meterReadingLiters !== null && body.meterReadingLiters !== ''
+            ? Number(body.meterReadingLiters)
+            : null,
+        previousMeterReadingLiters:
+          body.previousMeterReadingLiters !== undefined &&
+          body.previousMeterReadingLiters !== null &&
+          body.previousMeterReadingLiters !== ''
+            ? Number(body.previousMeterReadingLiters)
+            : null,
+        intervalDays:
+          body.intervalDays !== undefined && body.intervalDays !== null
+            ? Number(body.intervalDays)
+            : undefined,
+        activityContext: typeof body.activityContext === 'string' ? body.activityContext : undefined,
+        peopleAtHome:
+          body.peopleAtHome !== undefined
+            ? body.peopleAtHome !== null && body.peopleAtHome !== ''
+              ? Number(body.peopleAtHome)
+              : null
+            : undefined,
       });
-      res.json({ reading: updated.toJSON() });
+      const pendingContext = db.getPendingContextForReading(userId, updated.id);
+      res.json({ reading: updated.toJSON(), pendingContext });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to update reading.' });
+    }
+  });
+
+  app.patch('/api/readings/:id/context', (req, res) => {
+    const userId = requireUserId(req, res);
+    if (!userId) return;
+
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'Invalid reading ID.' });
+      return;
+    }
+
+    try {
+      const body = req.body ?? {};
+      const activityContext = typeof body.activityContext === 'string' ? body.activityContext : '';
+      const peopleAtHome =
+        body.peopleAtHome !== undefined
+          ? body.peopleAtHome !== null && body.peopleAtHome !== ''
+            ? Number(body.peopleAtHome)
+            : null
+          : undefined;
+
+      const updated = db.updateReadingContext(userId, id, {
+        activityContext: activityContext as never,
+        peopleAtHome,
+      });
+      if (!updated) {
+        res.status(404).json({ error: 'Reading not found.' });
+        return;
+      }
+      res.json({ reading: updated.toJSON() });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to update reading context.' });
     }
   });
 

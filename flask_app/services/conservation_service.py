@@ -45,7 +45,8 @@ class ConservationManager:
         sorted_r = sorted(readings, key=lambda r: r.date)
         recent_30 = sorted_r[-30:]
         recent_total = round(sum(r.volume_liters for r in recent_30), 1)
-        current_avg = round(recent_total / len(recent_30), 1) if recent_30 else 0.0
+        recent_days = sum(r.interval_days for r in recent_30)
+        current_avg = round(recent_total / recent_days, 1) if recent_days > 0 else 0.0
 
         monthly_limit = float(goal["monthly_limit_liters"])
         daily_target = float(goal["daily_target_liters"])
@@ -55,7 +56,7 @@ class ConservationManager:
         remaining = round(monthly_limit - recent_total, 1)
         utilization_pct = round((recent_total / monthly_limit) * 100.0, 1) if monthly_limit > 0 else 0.0
 
-        within_target = sum(1 for r in recent_30 if r.volume_liters <= daily_target)
+        within_target = sum(1 for r in recent_30 if r.get_daily_volume_liters() <= daily_target)
         evaluated_days = len(recent_30)
         adherence_pct = round((within_target / evaluated_days) * 100.0, 1) if evaluated_days > 0 else 0.0
 
@@ -63,23 +64,25 @@ class ConservationManager:
         after_r = [r for r in sorted_r if r.date >= action_start]
 
         has_readings = len(sorted_r) > 0
+        before_days = sum(r.interval_days for r in before_r)
+        after_days = sum(r.interval_days for r in after_r)
         before_avg = (
             0.0
             if not has_readings
-            else round(sum(r.volume_liters for r in before_r) / len(before_r), 1)
-            if before_r
+            else round(sum(r.volume_liters for r in before_r) / before_days, 1)
+            if before_days > 0
             else baseline_daily
         )
         after_avg = (
             0.0
             if not has_readings
-            else round(sum(r.volume_liters for r in after_r) / len(after_r), 1)
-            if after_r
+            else round(sum(r.volume_liters for r in after_r) / after_days, 1)
+            if after_days > 0
             else current_avg
         )
 
         daily_savings = round(before_avg - after_avg, 1) if has_readings else 0.0
-        active_days = max(len(after_r), len(recent_30)) if has_readings else 0
+        active_days = max(after_days, recent_days) if has_readings else 0
         total_saved = round(max(0.0, daily_savings * active_days), 1) if has_readings else 0.0
         savings_pct = round((daily_savings / before_avg) * 100.0, 1) if (has_readings and before_avg > 0) else 0.0
 

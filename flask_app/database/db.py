@@ -1,12 +1,20 @@
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 import hashlib
 import os
 import sqlite3
 from typing import Dict, List, Optional
 
-from models.domain import Alert, AlertObserver, FlowSensor, Reading, User, WaterMeter
+from models.domain import (
+    ALLOWED_ACTIVITY_CONTEXTS,
+    Alert,
+    AlertObserver,
+    FlowSensor,
+    Reading,
+    User,
+    WaterMeter,
+)
 from services.conservation_service import ConservationManager
 from services.demo_data import (
     generate_deterministic_demo_dataset,
@@ -49,6 +57,11 @@ class WaterDatabase:
         conn.execute("PRAGMA foreign_keys = ON")
         return conn
 
+    def _ensure_column(self, conn: sqlite3.Connection, table: str, column: str, alter_sql: str) -> None:
+        cols = [r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()]
+        if column not in cols:
+            conn.execute(alter_sql)
+
     def _init_schema(self) -> None:
         with self._connect() as conn:
             conn.executescript(
@@ -72,6 +85,12 @@ class WaterDatabase:
                     night_flow_lph REAL NOT NULL DEFAULT 2.0,
                     source TEXT NOT NULL DEFAULT 'manual',
                     notes TEXT NOT NULL DEFAULT '',
+                    reading_mode TEXT NOT NULL DEFAULT 'daily',
+                    meter_reading_liters REAL,
+                    previous_meter_reading_liters REAL,
+                    interval_days INTEGER NOT NULL DEFAULT 1,
+                    activity_context TEXT NOT NULL DEFAULT '',
+                    people_at_home INTEGER,
                     created_at TEXT NOT NULL DEFAULT (datetime('now')),
                     FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
                 );
@@ -87,8 +106,13 @@ class WaterDatabase:
                     rule_triggered TEXT NOT NULL,
                     reason TEXT NOT NULL,
                     expected_liters REAL NOT NULL,
+                    expected_min_liters REAL NOT NULL DEFAULT 0,
+                    expected_max_liters REAL NOT NULL DEFAULT 0,
+                    difference_liters REAL NOT NULL DEFAULT 0,
                     actual_liters REAL NOT NULL,
                     night_flow_lph REAL NOT NULL DEFAULT 0,
+                    abnormal_pattern TEXT NOT NULL DEFAULT '',
+                    activity_context TEXT NOT NULL DEFAULT '',
                     recommended_action TEXT NOT NULL,
                     status TEXT NOT NULL DEFAULT 'Active',
                     created_at TEXT NOT NULL DEFAULT (datetime('now')),
@@ -120,6 +144,55 @@ class WaterDatabase:
                 );
                 """
             )
+            self._ensure_column(
+                conn, "water_readings", "reading_mode",
+                "ALTER TABLE water_readings ADD COLUMN reading_mode TEXT NOT NULL DEFAULT 'daily'"
+            )
+            self._ensure_column(
+                conn, "water_readings", "meter_reading_liters",
+                "ALTER TABLE water_readings ADD COLUMN meter_reading_liters REAL"
+            )
+            self._ensure_column(
+                conn, "water_readings", "previous_meter_reading_liters",
+                "ALTER TABLE water_readings ADD COLUMN previous_meter_reading_liters REAL"
+            )
+            self._ensure_column(
+                conn, "water_readings", "interval_days",
+                "ALTER TABLE water_readings ADD COLUMN interval_days INTEGER NOT NULL DEFAULT 1"
+            )
+            self._ensure_column(
+                conn, "water_readings", "activity_context",
+                "ALTER TABLE water_readings ADD COLUMN activity_context TEXT NOT NULL DEFAULT ''"
+            )
+            self._ensure_column(
+                conn, "water_readings", "people_at_home",
+                "ALTER TABLE water_readings ADD COLUMN people_at_home INTEGER"
+            )
+            self._ensure_column(
+                conn, "alerts", "expected_min_liters",
+                "ALTER TABLE alerts ADD COLUMN expected_min_liters REAL NOT NULL DEFAULT 0"
+            )
+            self._ensure_column(
+                conn, "alerts", "expected_max_liters",
+                "ALTER TABLE alerts ADD COLUMN expected_max_liters REAL NOT NULL DEFAULT 0"
+            )
+            self._ensure_column(
+                conn, "alerts", "difference_liters",
+                "ALTER TABLE alerts ADD COLUMN difference_liters REAL NOT NULL DEFAULT 0"
+            )
+            self._ensure_column(
+                conn, "alerts", "abnormal_pattern",
+                "ALTER TABLE alerts ADD COLUMN abnormal_pattern TEXT NOT NULL DEFAULT ''"
+            )
+            self._ensure_column(
+                conn, "alerts", "activity_context",
+                "ALTER TABLE alerts ADD COLUMN activity_context TEXT NOT NULL DEFAULT ''"
+            )
+            legacy_users = conn.execute(
+                "SELECT DISTINCT user_id FROM alerts WHERE expected_max_liters = 0"
+            ).fetchall()
+        for row in legacy_users:
+            self.recompute_alerts_for_user(int(row["user_id"]))
 
     def _seed_initial_users(self) -> None:
         with self._connect() as conn:
@@ -225,7 +298,7 @@ class WaterDatabase:
             )
             uid = int(cur.lastrowid)
             conn.execute("INSERT INTO user_settings (user_id) VALUES (?)", (uid,))
-            target = uid and max(1, int(household_size)) * 105
+            target = max(1, int(household_size)) * 105
             conn.execute(
                 """INSERT INTO conservation_goals
                    (user_id, daily_target_liters, monthly_limit_liters, baseline_daily_liters, action_start_date, action_label)
@@ -271,47 +344,133 @@ class WaterDatabase:
         self.recompute_alerts(user_id)
         return self.get_user_settings(user_id)
 
+    def _row_to_reading(self, r: sqlite3.Row) -> Reading:
+        return Reading(
+            id=r["id"],
+            user_id=r["user_id"],
+            meter_id=r["meter_id"],
+            date=r["date"],
+            volume_liters=r["volume_liters"],
+            night_flow_lph=r["night_flow_lph"],
+            source=r["source"],
+            notes=r["notes"],
+            reading_mode=r["reading_mode"] or "daily",
+            meter_reading_liters=r["meter_reading_liters"],
+            previous_meter_reading_liters=r["previous_meter_reading_liters"],
+            interval_days=r["interval_days"] or 1,
+            activity_context=r["activity_context"] or "",
+            people_at_home=r["people_at_home"],
+            created_at=r["created_at"],
+        )
+
     def get_readings(self, user_id: int) -> List[Reading]:
         with self._connect() as conn:
             rows = conn.execute(
                 "SELECT * FROM water_readings WHERE user_id = ? ORDER BY date ASC, id ASC",
                 (user_id,),
             ).fetchall()
-        return [
-            Reading(
-                id=r["id"],
-                user_id=r["user_id"],
-                meter_id=r["meter_id"],
-                date=r["date"],
-                volume_liters=r["volume_liters"],
-                night_flow_lph=r["night_flow_lph"],
-                source=r["source"],
-                notes=r["notes"],
-                created_at=r["created_at"],
-            )
-            for r in rows
-        ]
+        return [self._row_to_reading(r) for r in rows]
+
+    def _resolve_cumulative_reading(
+        self,
+        user_id: int,
+        date_str: str,
+        meter_reading_liters: Optional[float],
+        previous_meter_reading_liters: Optional[float] = None,
+        interval_days: Optional[int] = None,
+        exclude_reading_id: Optional[int] = None,
+    ) -> tuple[float, float, float, int]:
+        if meter_reading_liters is None or meter_reading_liters <= 0:
+            raise ValueError("Current cumulative meter reading must be a positive number.")
+        curr = float(meter_reading_liters)
+        prev = float(previous_meter_reading_liters) if previous_meter_reading_liters is not None else None
+        cov_days = max(1, int(interval_days or 1))
+
+        with self._connect() as conn:
+            if exclude_reading_id:
+                prior_row = conn.execute(
+                    """SELECT id, date, meter_reading_liters FROM water_readings
+                       WHERE user_id = ? AND meter_reading_liters IS NOT NULL AND date <= ? AND id != ?
+                       ORDER BY date DESC, id DESC LIMIT 1""",
+                    (user_id, date_str, exclude_reading_id),
+                ).fetchone()
+            else:
+                prior_row = conn.execute(
+                    """SELECT id, date, meter_reading_liters FROM water_readings
+                       WHERE user_id = ? AND meter_reading_liters IS NOT NULL AND date <= ?
+                       ORDER BY date DESC, id DESC LIMIT 1""",
+                    (user_id, date_str),
+                ).fetchone()
+
+        if prev is None:
+            if not prior_row:
+                raise ValueError("Please provide a starting previous meter reading for your first cumulative entry.")
+            prev = float(prior_row["meter_reading_liters"])
+
+        if prior_row and prior_row["date"] < date_str and interval_days is None:
+            d1 = datetime.strptime(prior_row["date"], "%Y-%m-%d").date()
+            d2 = datetime.strptime(date_str, "%Y-%m-%d").date()
+            diff_days = (d2 - d1).days
+            if 1 <= diff_days <= 60:
+                cov_days = diff_days
+
+        vol = Reading.compute_consumption_from_meter(curr, prev)
+        return vol, round(curr, 1), round(prev, 1), cov_days
 
     def add_reading(
         self,
         user_id: int,
         date_str: str,
-        volume_liters: float,
+        volume_liters: Optional[float],
         night_flow_lph: float,
         notes: str = "",
         source: str = "manual",
+        reading_mode: str = "daily",
+        meter_reading_liters: Optional[float] = None,
+        previous_meter_reading_liters: Optional[float] = None,
+        interval_days: Optional[int] = None,
+        activity_context: str = "",
+        people_at_home: Optional[int] = None,
     ) -> Reading:
         user = self.get_user_by_id(user_id)
         if not user:
             raise ValueError("User not found.")
+
+        mode = "cumulative" if reading_mode == "cumulative" else "daily"
+        resolved_vol = float(volume_liters or 0.0)
+        curr_meter = None
+        prev_meter = None
+        cov_days = max(1, int(interval_days or 1))
+
+        if mode == "cumulative":
+            resolved_vol, curr_meter, prev_meter, cov_days = self._resolve_cumulative_reading(
+                user_id, date_str, meter_reading_liters, previous_meter_reading_liters, interval_days
+            )
+
         sensor = FlowSensor(sensor_id=f"FS-{user.get_meter_id()}")
         validated = sensor.capture_reading(
-            0, user_id, user.get_meter_id(), date_str, volume_liters, night_flow_lph, source, notes
+            0,
+            user_id,
+            user.get_meter_id(),
+            date_str,
+            resolved_vol,
+            night_flow_lph,
+            source,
+            notes,
+            mode,
+            curr_meter,
+            prev_meter,
+            cov_days,
+            activity_context,
+            people_at_home,
         )
         with self._connect() as conn:
             cur = conn.execute(
-                """INSERT INTO water_readings (user_id, meter_id, date, volume_liters, night_flow_lph, source, notes)
-                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                """INSERT INTO water_readings (
+                       user_id, meter_id, date, volume_liters, night_flow_lph, source, notes,
+                       reading_mode, meter_reading_liters, previous_meter_reading_liters,
+                       interval_days, activity_context, people_at_home
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     user_id,
                     validated.meter_id,
@@ -320,6 +479,12 @@ class WaterDatabase:
                     validated.night_flow_lph,
                     validated.source,
                     validated.notes,
+                    validated.reading_mode,
+                    validated.meter_reading_liters,
+                    validated.previous_meter_reading_liters,
+                    validated.interval_days,
+                    validated.activity_context,
+                    validated.people_at_home,
                 ),
             )
             new_id = int(cur.lastrowid)
@@ -332,24 +497,99 @@ class WaterDatabase:
         user_id: int,
         reading_id: int,
         date_str: str,
-        volume_liters: float,
+        volume_liters: Optional[float],
         night_flow_lph: float,
         notes: str = "",
+        reading_mode: str = "daily",
+        meter_reading_liters: Optional[float] = None,
+        previous_meter_reading_liters: Optional[float] = None,
+        interval_days: Optional[int] = None,
+        activity_context: Optional[str] = None,
+        people_at_home: Optional[int] = None,
     ) -> bool:
-        valid, errs = Reading.validate_input(date_str, volume_liters, night_flow_lph, notes)
+        with self._connect() as conn:
+            existing = conn.execute(
+                "SELECT * FROM water_readings WHERE id = ? AND user_id = ?",
+                (reading_id, user_id),
+            ).fetchone()
+        if not existing:
+            return False
+
+        mode = "cumulative" if reading_mode == "cumulative" else "daily"
+        resolved_vol = float(volume_liters or 0.0)
+        curr_meter = None
+        prev_meter = None
+        cov_days = max(1, int(interval_days or existing["interval_days"] or 1))
+
+        if mode == "cumulative":
+            fallback_prev = (
+                previous_meter_reading_liters
+                if previous_meter_reading_liters is not None
+                else existing["previous_meter_reading_liters"]
+            )
+            resolved_vol, curr_meter, prev_meter, cov_days = self._resolve_cumulative_reading(
+                user_id, date_str, meter_reading_liters, fallback_prev, interval_days, reading_id
+            )
+
+        next_ctx = activity_context if activity_context is not None else (existing["activity_context"] or "")
+        next_people = people_at_home if people_at_home is not None else existing["people_at_home"]
+
+        valid, errs = Reading.validate_input(
+            date_str, resolved_vol, night_flow_lph, notes,
+            mode, curr_meter, prev_meter, cov_days, next_ctx, next_people
+        )
         if not valid:
             raise ValueError(" ".join(errs))
+
         with self._connect() as conn:
             cur = conn.execute(
                 """UPDATE water_readings
-                   SET date = ?, volume_liters = ?, night_flow_lph = ?, notes = ?
+                   SET date = ?, volume_liters = ?, night_flow_lph = ?, notes = ?,
+                       reading_mode = ?, meter_reading_liters = ?, previous_meter_reading_liters = ?,
+                       interval_days = ?, activity_context = ?, people_at_home = ?
                    WHERE id = ? AND user_id = ?""",
-                (date_str, round(float(volume_liters), 1), round(float(night_flow_lph), 1), notes, reading_id, user_id),
+                (
+                    date_str, round(resolved_vol, 1), round(float(night_flow_lph), 1), notes,
+                    mode, curr_meter, prev_meter, cov_days, next_ctx, next_people,
+                    reading_id, user_id,
+                ),
             )
             changed = cur.rowcount > 0
         if changed:
             self.recompute_alerts(user_id)
         return changed
+
+    def update_reading_context(
+        self,
+        user_id: int,
+        reading_id: int,
+        activity_context: str,
+        people_at_home: Optional[int] = None,
+    ) -> Optional[Reading]:
+        if activity_context not in ALLOWED_ACTIVITY_CONTEXTS:
+            raise ValueError("Invalid activity context option.")
+        if people_at_home is not None and (not isinstance(people_at_home, int) or people_at_home < 1 or people_at_home > 20):
+            raise ValueError("People at home must be a whole number between 1 and 20.")
+
+        with self._connect() as conn:
+            existing = conn.execute(
+                "SELECT id, people_at_home FROM water_readings WHERE id = ? AND user_id = ?",
+                (reading_id, user_id),
+            ).fetchone()
+            if not existing:
+                return None
+            next_people = people_at_home if people_at_home is not None else existing["people_at_home"]
+            conn.execute(
+                "UPDATE water_readings SET activity_context = ?, people_at_home = ? WHERE id = ? AND user_id = ?",
+                (activity_context, next_people, reading_id, user_id),
+            )
+        self.recompute_alerts(user_id)
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM water_readings WHERE id = ? AND user_id = ?",
+                (reading_id, user_id),
+            ).fetchone()
+        return self._row_to_reading(row) if row else None
 
     def delete_reading(self, user_id: int, reading_id: int) -> bool:
         with self._connect() as conn:
@@ -378,8 +618,9 @@ class WaterDatabase:
         with self._connect() as conn:
             conn.execute("DELETE FROM water_readings WHERE user_id = ? AND source = 'demo'", (user_id,))
             conn.executemany(
-                """INSERT INTO water_readings (user_id, meter_id, date, volume_liters, night_flow_lph, source, notes)
-                   VALUES (?, ?, ?, ?, ?, 'demo', ?)""",
+                """INSERT INTO water_readings
+                   (user_id, meter_id, date, volume_liters, night_flow_lph, source, notes, reading_mode, interval_days, activity_context)
+                   VALUES (?, ?, ?, ?, ?, 'demo', ?, 'daily', 1, '')""",
                 [
                     (user_id, meter_id, item["date"], item["volume_liters"], item["night_flow_lph"], item["notes"])
                     for item in data
@@ -395,9 +636,8 @@ class WaterDatabase:
         self.recompute_alerts(user_id)
         return count
 
-    def recompute_alerts(self, user_id: int) -> None:
-        readings = self.get_readings(user_id)
-        settings = self.get_user_settings(user_id)
+    def _run_leak_analysis(self, user_id: int, readings: List[Reading], settings: Dict) -> Dict:
+        user = self.get_user_by_id(user_id)
         predictor = UsagePredictor(UsagePredictor.create_strategy(settings["forecast_strategy"]))
         forecast = predictor.predict(readings, int(settings["forecast_horizon_days"]))
         pred_map = {h["date"]: h["predicted_liters"] for h in forecast["historical"]}
@@ -411,9 +651,12 @@ class WaterDatabase:
                 historical_z_threshold=float(settings["historical_z_threshold"]),
             )
         )
-        observer = SqliteAlertCollector()
-        detector.attach(observer)
-        detector.analyze_readings(user_id, readings, pred_map)
+        return detector.analyze_readings(user_id, readings, pred_map, user.household_size if user else None)
+
+    def recompute_alerts(self, user_id: int) -> Dict:
+        readings = self.get_readings(user_id)
+        settings = self.get_user_settings(user_id)
+        analysis = self._run_leak_analysis(user_id, readings, settings)
 
         with self._connect() as conn:
             existing = conn.execute(
@@ -421,12 +664,15 @@ class WaterDatabase:
             ).fetchall()
             status_map = {f"{r['date']}::{r['rule_triggered']}": r["status"] for r in existing}
             conn.execute("DELETE FROM alerts WHERE user_id = ?", (user_id,))
-            for alert in observer.alerts:
+            for alert in analysis["generated_alerts"]:
                 status = status_map.get(f"{alert.date}::{alert.rule_triggered}", "Active")
                 conn.execute(
                     """INSERT INTO alerts
-                       (user_id, date, risk_level, rule_triggered, reason, expected_liters, actual_liters, night_flow_lph, recommended_action, status)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                       (user_id, date, risk_level, rule_triggered, reason, expected_liters,
+                        expected_min_liters, expected_max_liters, difference_liters,
+                        actual_liters, night_flow_lph, abnormal_pattern, activity_context,
+                        recommended_action, status)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (
                         user_id,
                         alert.date,
@@ -434,12 +680,27 @@ class WaterDatabase:
                         alert.rule_triggered,
                         alert.reason,
                         alert.expected_liters,
+                        alert.expected_min_liters,
+                        alert.expected_max_liters,
+                        alert.difference_liters,
                         alert.actual_liters,
                         alert.night_flow_lph,
+                        alert.abnormal_pattern,
+                        alert.activity_context,
                         alert.recommended_action,
                         status,
                     ),
                 )
+        return analysis
+
+    def get_pending_context_for_reading(self, user_id: int, reading_id: int) -> Optional[Dict]:
+        readings = self.get_readings(user_id)
+        settings = self.get_user_settings(user_id)
+        analysis = self._run_leak_analysis(user_id, readings, settings)
+        for p in analysis["pending_context_readings"]:
+            if p["reading_id"] == reading_id:
+                return p
+        return None
 
     def get_alerts(self, user_id: int) -> List[Dict]:
         with self._connect() as conn:
@@ -516,6 +777,18 @@ class WaterDatabase:
         meter = WaterMeter(user.get_meter_id(), user.id, sensor, readings)
         predictor = UsagePredictor(UsagePredictor.create_strategy(strategy))
         forecast = predictor.predict(readings, horizon)
+        pred_map = {h["date"]: h["predicted_liters"] for h in forecast["historical"]}
+
+        detector = LeakDetector(
+            LeakThresholds(
+                spike_percent_threshold=float(settings["spike_percent_threshold"]),
+                high_risk_percent_threshold=float(settings["high_risk_percent_threshold"]),
+                night_flow_threshold_lph=float(settings["night_flow_threshold_lph"]),
+                consecutive_abnormal_days=int(settings["consecutive_abnormal_days"]),
+                historical_z_threshold=float(settings["historical_z_threshold"]),
+            )
+        )
+        analysis = detector.analyze_readings(user_id, readings, pred_map, user.household_size)
 
         alerts = self.get_alerts(user_id)
         active_alerts = [a for a in alerts if a["status"] == "Active"]
@@ -545,6 +818,7 @@ class WaterDatabase:
             "leak_analysis": {
                 "overall_risk_level": overall_risk,
                 "active_alerts_count": len(active_alerts),
+                "pending_context_readings": analysis["pending_context_readings"],
             },
             "alerts": alerts,
             "conservation": conservation,

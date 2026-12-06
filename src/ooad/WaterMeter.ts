@@ -1,4 +1,4 @@
-import { DataSource, Reading } from './Reading';
+import { ActivityContext, DataSource, Reading, ReadingMode } from './Reading';
 import { FlowSensor, Sensor } from './Sensor';
 
 export interface AggregatedPeriod {
@@ -15,6 +15,9 @@ export interface UsageSummaryMetrics {
   totalReadings: number;
   latestDate: string | null;
   todayLiters: number;
+  latestWeeklyTotalLiters: number;
+  latestMeterReadingLiters: number | null;
+  latestMeterReadingDate: string | null;
   averageDailyLiters: number;
   sevenDayAverageLiters: number;
   thirtyDayAverageLiters: number;
@@ -45,23 +48,73 @@ export class WaterMeter {
     return [...this.readings];
   }
 
+  public getLatestCumulativeReading(): { meterReadingLiters: number; date: string } | null {
+    const cumulative = [...this.readings]
+      .filter((r) => r.meterReadingLiters !== null)
+      .sort((a, b) => a.date.localeCompare(b.date) || a.id - b.id);
+    if (cumulative.length === 0) return null;
+    const latest = cumulative[cumulative.length - 1];
+    return {
+      meterReadingLiters: latest.meterReadingLiters as number,
+      date: latest.date,
+    };
+  }
+
   public recordUsage(params: {
     id: number;
     date: string;
-    volumeLiters: number;
+    volumeLiters?: number;
     nightFlowLph: number;
     source: DataSource;
     notes?: string;
+    readingMode?: ReadingMode;
+    meterReadingLiters?: number | null;
+    previousMeterReadingLiters?: number | null;
+    intervalDays?: number;
+    activityContext?: ActivityContext;
+    peopleAtHome?: number | null;
   }): Reading {
+    let computedVolume = params.volumeLiters;
+    let previousMeter = params.previousMeterReadingLiters ?? null;
+    let intervalDays = params.intervalDays ?? 1;
+
+    if (params.readingMode === 'cumulative' && params.meterReadingLiters != null) {
+      if (previousMeter === null) {
+        const priorCumulative = [...this.readings]
+          .filter((r) => r.meterReadingLiters !== null && r.date < params.date)
+          .sort((a, b) => a.date.localeCompare(b.date) || a.id - b.id);
+        if (priorCumulative.length > 0) {
+          const prev = priorCumulative[priorCumulative.length - 1];
+          previousMeter = prev.meterReadingLiters;
+          const diffDays = Math.round(
+            (new Date(`${params.date}T12:00:00Z`).getTime() -
+              new Date(`${prev.date}T12:00:00Z`).getTime()) /
+              86400000
+          );
+          if (diffDays >= 1) intervalDays = diffDays;
+        }
+      }
+      if (previousMeter === null) {
+        throw new Error('Previous meter reading is required for the first cumulative reading.');
+      }
+      computedVolume = Reading.computeConsumptionFromMeter(params.meterReadingLiters, previousMeter);
+    }
+
     const reading = this.sensor.captureReading({
       id: params.id,
       userId: this.userId,
       meterId: this.meterId,
       date: params.date,
-      volumeLiters: params.volumeLiters,
+      volumeLiters: Number(computedVolume),
       nightFlowLph: params.nightFlowLph,
       source: params.source,
       notes: params.notes,
+      readingMode: params.readingMode,
+      meterReadingLiters: params.meterReadingLiters,
+      previousMeterReadingLiters: previousMeter,
+      intervalDays,
+      activityContext: params.activityContext,
+      peopleAtHome: params.peopleAtHome,
     });
     this.readings.push(reading);
     this.readings.sort((a, b) => a.date.localeCompare(b.date));
@@ -74,6 +127,9 @@ export class WaterMeter {
         totalReadings: 0,
         latestDate: null,
         todayLiters: 0,
+        latestWeeklyTotalLiters: 0,
+        latestMeterReadingLiters: null,
+        latestMeterReadingDate: null,
         averageDailyLiters: 0,
         sevenDayAverageLiters: 0,
         thirtyDayAverageLiters: 0,
@@ -86,36 +142,57 @@ export class WaterMeter {
 
     const sorted = [...this.readings].sort((a, b) => a.date.localeCompare(b.date));
     const totalVolumeLiters = sorted.reduce((acc, r) => acc + r.volumeLiters, 0);
-    const averageDailyLiters = totalVolumeLiters / sorted.length;
+    const totalCoveredDays = sorted.reduce((acc, r) => acc + r.intervalDays, 0);
+    const averageDailyLiters = totalCoveredDays > 0 ? totalVolumeLiters / totalCoveredDays : 0;
 
     const latest = sorted[sorted.length - 1];
     const last7 = sorted.slice(-7);
     const last30 = sorted.slice(-30);
 
+    const last7Days = last7.reduce((acc, r) => acc + r.intervalDays, 0);
+    const last30Days = last30.reduce((acc, r) => acc + r.intervalDays, 0);
+
     const weekdays = sorted.filter((r) => !r.isWeekend());
     const weekends = sorted.filter((r) => r.isWeekend());
 
+    const dailyRates = sorted.map((r) => r.getDailyVolumeLiters());
     const variance =
-      sorted.reduce((acc, r) => acc + Math.pow(r.volumeLiters - averageDailyLiters, 2), 0) / sorted.length;
+      dailyRates.reduce((acc, v) => acc + Math.pow(v - averageDailyLiters, 2), 0) / dailyRates.length;
+
+    const weeklyPeriods = this.getWeeklyAggregation();
+    const latestWeeklyTotalLiters =
+      weeklyPeriods.length > 0 ? weeklyPeriods[weeklyPeriods.length - 1].totalLiters : 0;
+    const latestCum = this.getLatestCumulativeReading();
 
     return {
       totalReadings: sorted.length,
       latestDate: latest.date,
-      todayLiters: Number(latest.volumeLiters.toFixed(1)),
+      todayLiters: Number(latest.getDailyVolumeLiters().toFixed(1)),
+      latestWeeklyTotalLiters,
+      latestMeterReadingLiters: latestCum?.meterReadingLiters ?? null,
+      latestMeterReadingDate: latestCum?.date ?? null,
       averageDailyLiters: Number(averageDailyLiters.toFixed(1)),
       sevenDayAverageLiters: Number(
-        (last7.reduce((acc, r) => acc + r.volumeLiters, 0) / last7.length).toFixed(1)
+        (last7.reduce((acc, r) => acc + r.volumeLiters, 0) / Math.max(1, last7Days)).toFixed(1)
       ),
       thirtyDayAverageLiters: Number(
-        (last30.reduce((acc, r) => acc + r.volumeLiters, 0) / last30.length).toFixed(1)
+        (last30.reduce((acc, r) => acc + r.volumeLiters, 0) / Math.max(1, last30Days)).toFixed(1)
       ),
       weekdayAverageLiters:
         weekdays.length > 0
-          ? Number((weekdays.reduce((acc, r) => acc + r.volumeLiters, 0) / weekdays.length).toFixed(1))
+          ? Number(
+              (
+                weekdays.reduce((acc, r) => acc + r.getDailyVolumeLiters(), 0) / weekdays.length
+              ).toFixed(1)
+            )
           : 0,
       weekendAverageLiters:
         weekends.length > 0
-          ? Number((weekends.reduce((acc, r) => acc + r.volumeLiters, 0) / weekends.length).toFixed(1))
+          ? Number(
+              (
+                weekends.reduce((acc, r) => acc + r.getDailyVolumeLiters(), 0) / weekends.length
+              ).toFixed(1)
+            )
           : 0,
       stdDevLiters: Number(Math.sqrt(variance).toFixed(1)),
       totalVolumeLiters: Number(totalVolumeLiters.toFixed(1)),
@@ -135,15 +212,16 @@ export class WaterMeter {
       .sort(([a], [b]) => a.localeCompare(b))
       .map(([period, items]) => {
         const total = items.reduce((s, r) => s + r.volumeLiters, 0);
-        const vols = items.map((r) => r.volumeLiters);
+        const coveredDays = items.reduce((s, r) => s + r.intervalDays, 0);
+        const dailyVols = items.map((r) => r.getDailyVolumeLiters());
         return {
           period,
           label: period,
           totalLiters: Number(total.toFixed(1)),
-          averageDailyLiters: Number((total / items.length).toFixed(1)),
+          averageDailyLiters: Number((total / Math.max(1, coveredDays)).toFixed(1)),
           readingCount: items.length,
-          maxLiters: Math.max(...vols),
-          minLiters: Math.min(...vols),
+          maxLiters: Math.max(...dailyVols),
+          minLiters: Math.min(...dailyVols),
         };
       });
   }
@@ -161,7 +239,8 @@ export class WaterMeter {
       .sort(([a], [b]) => a.localeCompare(b))
       .map(([period, items]) => {
         const total = items.reduce((s, r) => s + r.volumeLiters, 0);
-        const vols = items.map((r) => r.volumeLiters);
+        const coveredDays = items.reduce((s, r) => s + r.intervalDays, 0);
+        const dailyVols = items.map((r) => r.getDailyVolumeLiters());
         const [y, m] = period.split('-');
         const monthDate = new Date(Date.UTC(Number(y), Number(m) - 1, 1));
         const label = monthDate.toLocaleDateString('en-US', {
@@ -173,10 +252,10 @@ export class WaterMeter {
           period,
           label,
           totalLiters: Number(total.toFixed(1)),
-          averageDailyLiters: Number((total / items.length).toFixed(1)),
+          averageDailyLiters: Number((total / Math.max(1, coveredDays)).toFixed(1)),
           readingCount: items.length,
-          maxLiters: Math.max(...vols),
-          minLiters: Math.min(...vols),
+          maxLiters: Math.max(...dailyVols),
+          minLiters: Math.min(...dailyVols),
         };
       });
   }
